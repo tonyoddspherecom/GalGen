@@ -53,7 +53,7 @@ public sealed class WorldGenerator
     }
 
     /// One planet, with what's worked out for the whole of it.
-    private sealed class World
+    internal sealed class World
     {
         private const float EarthRadiusKm = 6371f;
         /// Samples along the faces of the coarse globe that sea level and climate are worked out on.
@@ -443,13 +443,118 @@ public sealed class WorldGenerator
             return new PlanetSurface(size, _sea, _rock, (float)(sea / all), heights, ground);
         }
 
+        /// How warm a place is in kelvin: colder towards the poles, and up mountains if there's air. `north` is from -1 at the south pole to 1.
+        internal float Heat(float north, float height)
+        {
+            float heat = _planet.TemperatureK + _poles * (.33f - north * north);
+            return _air ? heat - 6.5f * _planet.GravitySurface * Math.Max(height, 0f) / 1000f : heat;
+        }
+
+        /// Snow lies where it's colder than this. That takes water to make it; otherwise there's only what little freezes out at the poles of a cold world.
+        internal float Freezing => _sea == SeaType.Water ? 264f : 172f;
+
+        // ── for LandGenerator ─────────────────────────────────────────────────
+
+        internal SeaType Sea => _sea;
+        internal RockType Rock => _rock;
+        internal float RadiusKm => _radiusKm;
+        internal float Gravity => _planet.GravitySurface;
+
+        /// The directions of the cells of one row, eight to a vector.
+        private static void Place(CubeGrid grid, int face, int row, Span<float> x, Span<float> y, Span<float> z)
+        {
+            for (int i = 0; i < grid.Size; i++) (x[i], y[i], z[i]) = grid.Direction(grid.Index(face, i, row));
+        }
+
+        /// The heights of one row of cells, in metres above sea level, counting rows through all the faces; and how much each is mountain and edge, and how wet, from 0 to 255.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal void Row(CubeGrid grid, int row, float[] heights, byte[] mountains, byte[] edges, byte[] rain)
+        {
+            int size = grid.Size;
+            float[] x = new float[size], y = new float[size], z = new float[size];
+            Place(grid, row / size, row % size, x, y, z);
+            Span<float> mountain = stackalloc float[8], edge = stackalloc float[8], rx = stackalloc float[8], ry = stackalloc float[8], rz = stackalloc float[8];
+            for (int i = 0; i < size; i += 8)
+            {
+                V vx = Vector256.Create(x, i), vy = Vector256.Create(y, i), vz = Vector256.Create(z, i);
+                Shape s = At(vx, vy, vz, size / MathF.PI);
+                // The rain is only known coarsely, so it's looked up a little to one side or another, or its borders would be straight lines.
+                float finest = Math.Min(size / MathF.PI, 120f);
+                (vx + SphereNoise.Rolling(vx, vy, vz, 5f, finest, _seed + 93, .6f) * .09f).CopyTo(rx);
+                (vy + SphereNoise.Rolling(vx, vy, vz, 5f, finest, _seed + 94, .6f) * .09f).CopyTo(ry);
+                (vz + SphereNoise.Rolling(vx, vy, vz, 5f, finest, _seed + 95, .6f) * .09f).CopyTo(rz);
+                int at = row * size + i;
+                Hills(s.Height - Vector256.Create(_level), Vector256.Create(x, i), Vector256.Create(y, i), Vector256.Create(z, i), size / MathF.PI).CopyTo(heights, at);
+                s.Mountain.CopyTo(mountain);
+                s.Edge.CopyTo(edge);
+                for (int k = 0; k < 8; k++)
+                {
+                    mountains[at + k] = (byte)Math.Clamp(mountain[k] * 128f, 0f, 255f);
+                    edges[at + k] = (byte)Math.Clamp(edge[k] * 128f, 0f, 255f);
+                    var (face, a, b) = PlanetSurface.Locate(rx[k], ry[k], rz[k]);
+                    rain[at + k] = (byte)Math.Clamp(RainAt(face, a, b) * 255f, 0f, 255f);
+                }
+            }
+        }
+
+        /// The cells near those of one row, each up to a cell and a half (of `width`, in radii) to one side, smoothly from one to the next.
+        internal void Bent(CubeGrid grid, int row, float width, int[] cells)
+        {
+            int size = grid.Size;
+            float[] x = new float[size], y = new float[size], z = new float[size];
+            Place(grid, row / size, row % size, x, y, z);
+            float often = 1f / (3.5f * width);
+            for (int i = 0; i < size; i += 8)
+            {
+                V vx = Vector256.Create(x, i), vy = Vector256.Create(y, i), vz = Vector256.Create(z, i), sx = vx * often, sy = vy * often, sz = vz * often;
+                (vx + SphereNoise.Noise(sx, sy, sz, _seed + 96 + size) * (width * 2.6f)).CopyTo(x, i);
+                (vy + SphereNoise.Noise(sx, sy, sz, _seed + 97 + size) * (width * 2.6f)).CopyTo(y, i);
+                (vz + SphereNoise.Noise(sx, sy, sz, _seed + 98 + size) * (width * 2.6f)).CopyTo(z, i);
+            }
+            for (int i = 0; i < size; i++) cells[i] = grid.At(x[i], y[i], z[i]);
+        }
+
+        /// The land with hills on it, for rivers to find their way between: from far off it's too smooth to need them. The highest
+        /// peaks are brought down, as rock can't hold up any that stand so far above the rest.
+        private V Hills(V height, V x, V y, V z, float finest)
+        {
+            V one = V.One, zero = V.Zero;
+            V over = Vector256.Max(height - Vector256.Create(_relief * .5f), zero);
+            height -= over - over / (one + over * (1f / (_relief * .8f)));
+            V rough = SphereNoise.Rolling(x, y, z, 26f, finest, _seed + 91, .62f), uneven = SphereNoise.Noise(x * 6f, y * 6f, z * 6f, _seed + 92) + Vector256.Create(.75f);
+            V high = Vector256.Min(Vector256.Max(height, zero) * .3f, Vector256.Create(_relief * .13f));
+            V deep = Vector256.Min(Vector256.Max(-height, zero) * .06f, Vector256.Create(150f));
+            return height + rough * uneven * (Vector256.Create(90f) + high + deep);
+        }
+
+        /// What the ground is along one row of cells, for the heights they have now.
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        internal void RowGround(CubeGrid grid, int row, float[] heights, byte[] mountains, byte[] edges, byte[] rain, bool[] sea, GroundType[] ground)
+        {
+            int size = grid.Size;
+            float[] x = new float[size], y = new float[size], z = new float[size];
+            Place(grid, row / size, row % size, x, y, z);
+            Span<float> patch = stackalloc float[8], wide = stackalloc float[8];
+            float finest = size / MathF.PI;
+            for (int i = 0; i < size; i += 8)
+            {
+                V vx = Vector256.Create(x, i), vy = Vector256.Create(y, i), vz = Vector256.Create(z, i);
+                SphereNoise.Rolling(vx, vy, vz, 7f, finest, _seed + 81, .6f).CopyTo(patch);
+                SphereNoise.Rolling(vx, vy, vz, 1.8f, Math.Min(finest, 60f), _seed + 82).CopyTo(wide);
+                for (int k = 0; k < 8; k++)
+                {
+                    int at = row * size + i + k;
+                    float height = sea[at] ? Math.Min(heights[at], -1f) : Math.Max(heights[at], 0f);
+                    ground[at] = Ground(height, mountains[at] / 128f, edges[at] / 128f, patch[k], wide[k], y[i + k], rain[at] / 255f);
+                }
+            }
+        }
+
         /// What the ground is. `patch` and `wide` are noise, fine and coarse, that keep borders from being smooth lines.
         private GroundType Ground(float height, float mountain, float edge, float patch, float wide, float north, float rain)
         {
             bool under = height < 0f && _sea != SeaType.None;
-            // Colder towards the poles, and up mountains if there's air.
-            float heat = _planet.TemperatureK + _poles * (.33f - north * north) + 5f * patch;
-            if (_air && !under) heat -= 6.5f * _planet.GravitySurface * Math.Max(height, 0f) / 1000f;
+            float heat = Heat(north, under ? 0f : height) + 5f * patch;
             float mottled = wide + .4f * patch;
 
             switch (_planet.Type)
@@ -466,9 +571,7 @@ public sealed class WorldGenerator
                     return mottled < -.2f || _air && north * north > .5f ? GroundType.Snow : GroundType.Ice;
             }
             if (under) return heat < 266f ? GroundType.Ice : GroundType.Water;
-            // Snow, where there's water to make it; and otherwise only what little freezes out at the poles of a cold world.
-            float freezing = _sea == SeaType.Water ? 264f : 172f;
-            if (heat < freezing) return heat < freezing - 12f && mountain < .2f ? GroundType.Ice : GroundType.Snow;
+            if (heat < Freezing) return heat < Freezing - 12f && mountain < .2f ? GroundType.Ice : GroundType.Snow;
             if (mountain > .33f + .15f * patch) return GroundType.Rock;
             rain += .22f * patch + .1f * wide;
             if (_plants && heat < 318f)
