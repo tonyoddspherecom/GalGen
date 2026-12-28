@@ -1,0 +1,564 @@
+using System.Runtime.Intrinsics;
+using UniverseGen.Models;
+
+namespace UniverseGen.Generation;
+
+public sealed partial class PatchGenerator
+{
+    /// What rivers do to a square: the courses they take, the flat ground beside them, their beds, sandbanks, and the boulders in the steep ones.
+    private sealed partial class Work
+    {
+        /// A short straight piece of a river, from one place to another in columns and rows.
+        private readonly record struct Reach(float Column, float Row, float ToColumn, float ToRow, float Height, float ToHeight, float Flow)
+        {
+            /// How sharply it turns here: half its width over the radius of the turn. More than 0 is to the right.
+            public float Turn { get; init; }
+            /// The same at its far end.
+            public float ToTurn { get; init; }
+            /// From 0 where it's too steep to wander to 1 on flat ground.
+            public float Gentle { get; init; }
+
+            /// How far a place is from it, how high the river is at the nearest part of it and how sharply it turns there, and how far away the place is, less than 0 if to the left.
+            public (float Away, float Height, float Turn, float Side) At(float column, float row)
+            {
+                float dc = ToColumn - Column, dr = ToRow - Row, length = MathF.Max(dc * dc + dr * dr, 1e-6f), x = column - Column, y = row - Row;
+                float t = Math.Clamp((x * dc + y * dr) / length, 0f, 1f), side = (dc * y - dr * x) / MathF.Sqrt(length);
+                x -= dc * t;
+                y -= dr * t;
+                float away = MathF.Sqrt(x * x + y * y);
+                return (away, Height + (ToHeight - Height) * t, Turn + (ToTurn - Turn) * t, side < 0f ? -away : away);
+            }
+        }
+
+        private readonly List<Reach> _reaches = [];
+        /// River beds and the flat ground beside them, which nothing else wears.
+        private readonly bool[] _held;
+        /// The way on for water on a river's course, which it has to take; or Nowhere.
+        private readonly byte[] _led;
+
+        /// The bigger land's rivers that are big enough to follow: smaller ones find their own way.
+        private float Least => Math.Max(.05f, (float)(_from.Metres * _from.Metres * 10 / SecondsInYear));
+
+        /// Metres from one bend of a river to the next but one, which goes with its width.
+        private static float Bend(float flow) => 11f * Width(flow);
+
+        /// How far bends of a length are this square's to add, from 0 to 1. Longer ones are in the bigger land already, and shorter ones wouldn't show.
+        private float Ours(float bend)
+        {
+            static float Shows(float bend, double metres) => Math.Clamp((float)(bend / metres - 8) / 4f, 0f, 1f);
+            return Shows(bend, _finest) * (1f - Shows(bend, _from.Metres));
+        }
+
+        private float Spot(double column, double row, double length, int seed)
+        {
+            var (x, y, z) = _frame.Flat(column, row);
+            double u = x / length, v = y / length, w = z / length, fu = Math.Floor(u), fv = Math.Floor(v), fw = Math.Floor(w);
+            return SphereNoise.NoiseFrom(Vector256.Create((int)fu), Vector256.Create((int)fv), Vector256.Create((int)fw),
+                Vector256.Create((float)(u - fu)), Vector256.Create((float)(v - fv)), Vector256.Create((float)(w - fw)), seed)[0];
+        }
+
+        /// Smooth noise with features of any length, made of the two nearest powers of two, so that it changes smoothly as the length does.
+        private float SpotOf(double column, double row, float length, int seed)
+        {
+            float power = MathF.Log2(length), low = MathF.Floor(power), t = power - low;
+            return Spot(column, row, Math.Pow(2, low), seed + (int)low * 31) * (1f - t) + Spot(column, row, Math.Pow(2, low + 1), seed + (int)low * 31 + 31) * t;
+        }
+
+        /// Works out the courses of the bigger land's rivers, and has the ground fall all the way along them. They depend only on where they are
+        /// on the planet and not on the square, so that they meet from one square to the next.
+        private void Valleys()
+        {
+            HashSet<int> under = Under();
+            float least = Least, wide = (float)(_from.Metres / _metres);
+            var places = new Dictionary<int, (double Column, double Row)>();
+            var smooth = new Dictionary<int, (double Column, double Row)>();
+            var gentle = new Dictionary<int, float>();
+            var ways = new Dictionary<int, (double Column, double Row)[]>();
+            var rounds = new Dictionary<(int Cell, int Part), (double Column, double Row)>();
+
+            // Upstream first.
+            var ends = new Dictionary<int, int>();
+            foreach (int cell in under.Where(Runs).OrderByDescending(ToEnd).ThenBy(c => c))
+            {
+                int next = Onward(cell);
+                var way = Way(cell);
+                float flow = _from.Flow(cell), h0 = _from.Height(cell), h1 = _from.Sea(next) ? Math.Min(h0, 0f) : Math.Min(_from.Height(next), h0), half = Width(flow) / 2f / _metres;
+                for (int i = 0; i < way.Length; i++)
+                {
+                    var (c0, r0) = Round(cell, i);
+                    var (c1, r1) = i + 1 < way.Length ? Round(cell, i + 1) : Runs(next) ? Round(next, 0) : Walk(cell, i, 1);
+                    float s = i / (float)way.Length, e = (i + 1f) / way.Length;
+                    float turn = Turn(cell, i, half), toTurn = i + 1 < way.Length ? Turn(cell, i + 1, half) : Runs(next) ? Turn(next, 0, half) : turn;
+                    _reaches.Add(new Reach((float)c0, (float)r0, (float)c1, (float)r1, h0 + (h1 - h0) * s, h0 + (h1 - h0) * e, flow) { Turn = turn, ToTurn = toTurn, Gentle = Gentle(cell) });
+                }
+            }
+            Lower(wide);
+
+            // By which way it's going a width and a half back, and the same on.
+            float Turn(int cell, int part, float half)
+            {
+                var (column, row) = Way(cell)[part];
+                var back = Along(cell, part, -1, Math.Max(half * 3f, 2f));
+                var on = Along(cell, part, 1, Math.Max(half * 3f, 2f));
+                double ax = column - back.Column, ay = row - back.Row, bx = on.Column - column, by = on.Row - row, a = Math.Sqrt(ax * ax + ay * ay), b = Math.Sqrt(bx * bx + by * by);
+                return a * b < 1e-6 ? 0f : (float)(Math.Atan2(ax * by - ay * bx, ax * bx + ay * by) / ((a + b) / 2) * half);
+            }
+
+            // A place on a river, with the corners taken off.
+            (double Column, double Row) Round(int cell, int part)
+            {
+                if (rounds.TryGetValue((cell, part), out var known)) return known;
+                var (column, row) = Way(cell)[part];
+                float far = Width(_from.Flow(cell)) / _metres * .75f;
+                if (far > 1f)
+                {
+                    column *= 3;
+                    row *= 3;
+                    for (int k = 1; k <= 2; k++)
+                    {
+                        var (a, b) = (Along(cell, part, -1, far * k), Along(cell, part, 1, far * k));
+                        column += (a.Column + b.Column) * (3 - k);
+                        row += (a.Row + b.Row) * (3 - k);
+                    }
+                    column /= 9;
+                    row /= 9;
+                }
+                return rounds[(cell, part)] = (column, row);
+            }
+
+            int ToEnd(int cell)
+            {
+                var passed = new List<int>();
+                int steps = 0;
+                for (; Runs(cell); cell = Onward(cell))
+                {
+                    if (ends.TryGetValue(cell, out steps)) break;
+                    passed.Add(cell);
+                }
+                for (int i = passed.Count - 1; i >= 0; i--) ends[passed[i]] = ++steps;
+                return steps;
+            }
+
+            bool Runs(int cell) => cell >= 0 && !_from.Sea(cell) && _from.Flow(cell) >= least && Onward(cell) >= 0;
+
+            (double Column, double Row) Place(int cell)
+            {
+                if (!places.TryGetValue(cell, out var place)) { Inside(cell, out place.Column, out place.Row); places[cell] = place; }
+                return place;
+            }
+
+            // The biggest river that runs into a cell.
+            int Upstream(int cell)
+            {
+                int best = -1;
+                for (int way = 0; way < CubeGrid.Ways; way++)
+                    if (_from.Next(cell, way) is var n && Runs(n) && Onward(n) == cell && (best < 0 || _from.Flow(n) > _from.Flow(best))) best = n;
+                return best;
+            }
+
+            // The bigger land's rivers turn only by eighths of a circle. This evens them out over about their own width.
+            (double Column, double Row) Smooth(int cell)
+            {
+                if (smooth.TryGetValue(cell, out var known)) return known;
+                var (column, row) = Place(cell);
+                if (Runs(cell))
+                {
+                    int most = Math.Clamp((int)Math.Ceiling(Width(_from.Flow(cell)) * .8 / _from.Metres), 1, 12), up = cell, down = cell;
+                    double all = most + 1;
+                    column *= all;
+                    row *= all;
+                    for (int k = 1; k <= most; k++)
+                    {
+                        up = Upstream(up);
+                        down = Onward(down);
+                        if (up < 0 || down < 0) break;
+                        var (a, b) = (Place(up), Place(down));
+                        double weight = most + 1 - k;
+                        column += (a.Column + b.Column) * weight;
+                        row += (a.Row + b.Row) * weight;
+                        all += weight * 2;
+                        if (!Runs(down)) break;
+                    }
+                    column /= all;
+                    row /= all;
+                }
+                return smooth[cell] = (column, row);
+            }
+
+            float Gentle(int cell)
+            {
+                if (!Runs(cell)) return 1f;
+                if (gentle.TryGetValue(cell, out float known)) return known;
+                int up = cell, down = cell, steps = 0;
+                for (int k = 0; k < 4; k++)
+                {
+                    if (Upstream(up) is var u && u >= 0) { up = u; steps++; }
+                    if (Runs(down)) { down = Onward(down); steps++; }
+                }
+                float fall = (_from.Height(up) - Math.Max(_from.Height(down), 0f)) / (steps * 1.2f * (float)_from.Metres);
+                return gentle[cell] = Math.Clamp((.02f - fall) / .014f, 0f, 1f);
+            }
+
+            // To the right of the way a river runs, broadly, one unit long.
+            (double Column, double Row) Right(int cell)
+            {
+                int most = Math.Clamp((int)Math.Ceiling(Width(_from.Flow(cell)) * 8 / _from.Metres), 1, 8), up = cell, down = cell;
+                for (int k = 0; k < most; k++)
+                {
+                    if (Upstream(up) is var u && u >= 0) up = u;
+                    if (Runs(down)) down = Onward(down);
+                }
+                var (a, b) = (Smooth(up), Smooth(down));
+                double x = b.Column - a.Column, y = b.Row - a.Row, l = Math.Max(Math.Sqrt(x * x + y * y), 1e-6);
+                return (-y / l, x / l);
+            }
+
+            // Where a river's bends move it from its even course: only sideways, or it would double back on itself.
+            (double Column, double Row) Shift(double column, double row, int cell)
+            {
+                float width = Width(Math.Max(_from.Flow(cell), least)), much = Ours(width * 11f) * Gentle(cell);
+                if (much <= 0f || !Runs(cell)) return (0, 0);
+                float far = SpotOf(column, row, width * 4.5f, _world.Seed + 1301) * width * 7.5f * much / _metres;
+                var right = Right(cell);
+                return (right.Column * far, right.Row * far);
+            }
+
+            // The places along a cell's piece of river, up to where the next cell's begins.
+            (double Column, double Row)[] Way(int cell)
+            {
+                if (ways.TryGetValue(cell, out var known)) return known;
+                int next = Onward(cell);
+                var (from, to) = (Smooth(cell), Smooth(next));
+                double length = Math.Sqrt((to.Column - from.Column) * (to.Column - from.Column) + (to.Row - from.Row) * (to.Row - from.Row));
+                int parts = Math.Clamp((int)Math.Ceiling(length / Math.Max(1.5, Width(_from.Flow(cell)) * .6 / _metres)), 1, 64);
+                var way = new (double, double)[parts];
+                for (int i = 0; i < parts; i++)
+                {
+                    double t = i / (double)parts, column = from.Column + (to.Column - from.Column) * t, row = from.Row + (to.Row - from.Row) * t;
+                    var (a, b) = (Shift(column, row, cell), Shift(column, row, next));
+                    way[i] = (column + a.Column + (b.Column - a.Column) * t, row + a.Row + (b.Row - a.Row) * t);
+                }
+                return ways[cell] = way;
+            }
+
+            (double Column, double Row) Walk(int cell, int part, int way)
+            {
+                part += way;
+                if (part >= 0 && part < Way(cell).Length) return Way(cell)[part];
+                if (part < 0) return Upstream(cell) is var up && up >= 0 ? Way(up)[^1] : Way(cell)[0];
+                int next = Onward(cell);
+                return Runs(next) ? Way(next)[0] : Smooth(next);
+            }
+
+            // The place so many points up or down a river.
+            (double Column, double Row) Along(int cell, int part, int way, float far)
+            {
+                var at = Way(cell)[part];
+                for (int guard = 0; guard < 400 && far > 0; guard++)
+                {
+                    var to = Walk(cell, part, way);
+                    float one = (float)Math.Sqrt((to.Column - at.Column) * (to.Column - at.Column) + (to.Row - at.Row) * (to.Row - at.Row));
+                    if (one > far) return (at.Column + (to.Column - at.Column) * (far / one), at.Row + (to.Row - at.Row) * (far / one));
+                    far -= one;
+                    at = to;
+                    part += way;
+                    if (part >= 0 && part < Way(cell).Length) continue;
+                    int other = part < 0 ? Upstream(cell) : Onward(cell);
+                    if (!Runs(other)) break;
+                    cell = other;
+                    part = part < 0 ? Way(cell).Length - 1 : 0;
+                }
+                return at;
+            }
+        }
+
+        /// The bigger land's cells that are under the square, or near enough for their rivers to reach it.
+        private HashSet<int> Under()
+        {
+            int skip = Math.Max((int)(_from.Metres / _metres / 2), 1);
+            var under = new HashSet<int>();
+            for (int row = 0; row < _size + skip; row += skip)
+            {
+                int at = Math.Min(row, _size - 1);
+                var (east, north) = Bends(at);
+                for (int column = 0; column < _size + skip; column += skip) under.Add(Under(Math.Min(column, _size - 1), at, east, north).Cell);
+            }
+            List<int> ring = [.. under];
+            for (int i = 0; i < 10; i++)
+            {
+                var wider = new List<int>();
+                foreach (int cell in ring)
+                    for (int way = 0; way < CubeGrid.Ways; way++) if (_from.Next(cell, way) is var n && n >= 0 && under.Add(n)) wider.Add(n);
+                ring = wider;
+            }
+            return under;
+        }
+
+        /// Brings the ground down to the rivers: their beds, then where it's gentle a plain that their bends have worn flat, then the sides of the valley.
+        private void Lower(float wide)
+        {
+            var near = new float[_height.Length];
+            var which = new int[_height.Length];
+            (float Bed, float Flat, float Plain) Sizes(Reach reach)
+            {
+                float width = Width(reach.Flow) / _metres, bed = Math.Max(width / 2f, 1f), plain = reach.Gentle * Ours(Bend(reach.Flow));
+                return (bed, bed + 2.5f * width * plain, plain);
+            }
+            for (int i = 0; i < _reaches.Count; i++)
+            {
+                var (bed, flat, _) = Sizes(_reaches[i]);
+                int index = i + 1;
+                Near(_reaches[i], flat + wide, (at, away) => { if (which[at] == 0 || away - bed < near[at]) (near[at], which[at]) = (away - bed, index); });
+            }
+            Parallel.For(0, _size, Limit, row =>
+            {
+                for (int column = 0; column < _size; column++)
+                {
+                    int at = row * _size + column;
+                    if (which[at] == 0) continue;
+                    Reach reach = _reaches[which[at] - 1];
+                    var (bed, flat, plain) = Sizes(reach);
+                    float past = near[at], height = reach.At(column, row).Height;
+                    if (past > 0f)
+                    {
+                        height += Math.Min(past * _metres / Math.Max(Width(reach.Flow), _metres), 1f) * (.3f + .35f * Depth(reach.Flow)) * plain;
+                        past = Math.Max(past + bed - flat, 0f);
+                        height += plain > .05f ? past * _metres * .5f : past * past / wide * _metres;
+                    }
+                    if (_rise[at] > height) _rise[at] = height;
+                    else if (near[at] > 0f) continue;
+                    if (past <= 0f) _held[at] = true;
+                }
+            });
+        }
+
+        /// Everywhere within so many points of a reach, and how far away it is.
+        private void Near(Reach reach, float far, Action<int, float> each)
+        {
+            int left = (int)Math.Max(Math.Min(reach.Column, reach.ToColumn) - far, 0), right = (int)Math.Min(Math.Max(reach.Column, reach.ToColumn) + far + 1, _size - 1);
+            int top = (int)Math.Max(Math.Min(reach.Row, reach.ToRow) - far, 0), bottom = (int)Math.Min(Math.Max(reach.Row, reach.ToRow) + far + 1, _size - 1);
+            for (int r = top; r <= bottom; r++)
+                for (int c = left; c <= right; c++)
+                    if (reach.At(c, r).Away is var away && away <= far) each(r * _size + c, away);
+        }
+
+        /// Marks the way that water takes along the rivers, point by point, and where they cross the square's edges.
+        /// Later reaches are further down, so going over marks already made can never lead water in a circle.
+        private void Lead(List<(int Cell, bool In)> gates)
+        {
+            Array.Fill(_led, PlanetLand.Nowhere);
+            var crossings = new Dictionary<int, (bool In, float Flow)>();
+            var rivers = new Dictionary<int, float>();
+            foreach (Reach reach in _reaches)
+            {
+                int c = (int)MathF.Round(reach.Column), r = (int)MathF.Round(reach.Row), toC = (int)MathF.Round(reach.ToColumn), toR = (int)MathF.Round(reach.ToRow);
+                while (c != toC || r != toR)
+                {
+                    int dc = Math.Abs(toC - c), dr = Math.Abs(toR - r), sc = Math.Sign(toC - c), sr = Math.Sign(toR - r);
+                    // Straight along the longer way, and aslant for the rest.
+                    if (dc > dr && dr * 2 < dc) sr = 0;
+                    if (dr > dc && dc * 2 < dr) sc = 0;
+                    bool from = (uint)c < (uint)_size && (uint)r < (uint)_size, to = (uint)(c + sc) < (uint)_size && (uint)(r + sr) < (uint)_size;
+                    int cell = r * _size + c, next = (r + sr) * _size + c + sc;
+                    if (from && to)
+                    {
+                        for (int way = 0; way < CubeGrid.Ways; way++) if (CubeGrid.Across[way] == sc && CubeGrid.Down[way] == sr) _led[cell] = (byte)way;
+                        if (crossings.TryGetValue(cell, out var was) && !was.In) crossings.Remove(cell);
+                    }
+                    else if (from)
+                    {
+                        _led[cell] = PlanetLand.Nowhere;
+                        crossings[cell] = (false, reach.Flow);
+                    }
+                    else if (to)
+                    {
+                        crossings[next] = (true, reach.Flow);
+                    }
+                    c += sc;
+                    r += sr;
+                }
+            }
+            foreach (var (cell, (inward, flow)) in crossings.OrderBy(x => x.Key))
+            {
+                if (_sea[cell]) continue;
+                if (inward) _in.Add((cell, flow));
+                Gate(gates, cell, inward, (int)Math.Max(Width(flow) / _metres, 3f));
+            }
+        }
+
+        /// Makes a place where a river crosses the edge, with no other way out beside it.
+        private void Gate(List<(int Cell, bool In)> gates, int cell, bool inward, int reach)
+        {
+            gates.Add((cell, inward));
+            int column = cell & (_size - 1), row = cell / _size;
+            for (int k = -reach; k <= reach; k++)
+            {
+                if (row == 0 || row == _size - 1) { if ((uint)(column + k) < (uint)_size) _outlet[cell + k] = false; }
+                if (column == 0 || column == _size - 1) { if ((uint)(row + k) < (uint)_size) _outlet[cell + k * _size] = false; }
+            }
+        }
+
+        // ── beds ──────────────────────────────────────────────────────────────
+
+        /// Metres across, and deep, that a river of so many m³/s has worn its bed.
+        private static float Width(float flow) => 5f * MathF.Sqrt(flow);
+        private static float Depth(float flow) => .35f * MathF.Pow(flow, .4f);
+
+        /// What Beds gives for places that aren't water.
+        private const float Sand = -1f, Boulder = -2f;
+
+        /// Cuts the beds of rivers wide enough to show, and gives how deep the water is in them.
+        private float[] Beds()
+        {
+            var water = new float[_height.Length];
+            Followed(water);
+            // Then the streams that found their own way.
+            for (int i = _land - 1; i >= 0; i--)
+            {
+                int cell = _order[i];
+                float half = Width(_flow[cell]) / 2f / _metres;
+                if (half < .5f || water[cell] != 0f) continue;
+                int column = cell & (_size - 1), row = cell / _size, reach = (int)MathF.Ceiling(half * 1.7f);
+                float depth = Depth(_flow[cell]), top = _level[cell] - (Lake(cell) ? 0f : .15f * depth);
+                for (int r = Math.Max(row - reach, 0); r <= Math.Min(row + reach, _size - 1); r++)
+                    for (int c = Math.Max(column - reach, 0); c <= Math.Min(column + reach, _size - 1); c++)
+                    {
+                        int at = r * _size + c;
+                        // Not zero is a bigger river's bed, unless it's another piece of this one's.
+                        if (_sea[at] || water[at] < 0f) continue;
+                        float away = MathF.Sqrt((r - row) * (r - row) + (c - column) * (c - column)) / half;
+                        if (away <= 1f)
+                        {
+                            float bed = top - depth * (1f - away * away * .85f);
+                            if (_height[at] <= bed) continue;
+                            _height[at] = bed;
+                            water[at] = Math.Max(water[at], top - bed);
+                        }
+                        // The banks slope up from it.
+                        else if (away < 1.7f && water[at] == 0f) _height[at] = Math.Min(_height[at], top + .1f + (away - 1f) * half * _metres * .45f);
+                    }
+            }
+            return water;
+        }
+
+        /// The beds of the rivers that Valleys follows: deep on the outside of a bend, with a sandbank on the inside.
+        private void Followed(float[] water)
+        {
+            var near = new float[_height.Length];
+            var which = new int[_height.Length];
+            for (int i = 0; i < _reaches.Count; i++)
+            {
+                float half = Width(_reaches[i].Flow) / 2f / _metres;
+                if (half < .5f) continue;
+                int index = i + 1;
+                Near(_reaches[i], half * 1.7f, (at, away) =>
+                {
+                    away /= half;
+                    // Where a stream joins a river, the river's bed goes over the stream's.
+                    bool closer = which[at] == 0 || (away <= 1f && near[at] <= 1f && _reaches[which[at] - 1].Flow is var other && other != _reaches[index - 1].Flow ? _reaches[index - 1].Flow > other : away < near[at]);
+                    if (closer) (near[at], which[at]) = (away, index);
+                });
+            }
+            Parallel.For(0, _size, Limit, row =>
+            {
+                for (int column = 0; column < _size; column++)
+                {
+                    int at = row * _size + column;
+                    if (which[at] == 0 || _sea[at]) continue;
+                    Reach reach = _reaches[which[at] - 1];
+                    var (_, level, turn, side) = reach.At(column, row);
+                    float width = Width(reach.Flow), half = width / 2f / _metres, depth = Depth(reach.Flow), away = near[at];
+                    float top = level - .15f * depth;
+                    if (Lake(at) && _level[at] > top + .5f) continue;
+                    // Which side of the middle this is: 1 at the bank on the inside of the bend, and -1 at the one on the outside.
+                    float inner = Math.Clamp(side / half, -1.7f, 1.7f) * MathF.Sign(turn);
+                    float sandy = Math.Clamp((width / _metres - 5f) / 5f, 0f, 1f) * reach.Gentle, sharp = Math.Clamp(MathF.Abs(turn) * 5f - .1f, 0f, 1f) * sandy;
+                    if (away <= 1f)
+                    {
+                        float deep = 1f - .85f * away * away - sharp * (inner > 0f ? 1.25f * Ease((inner + .05f) / .7f) : -.5f * Ease(-inner));
+                        // Banks in midstream, where it's wide.
+                        if (sandy > 0f && width > 20f) deep -= sandy * 1.25f * Ease((SpotOf(column, row, width * .9f, _world.Seed + 3301) - .33f) / .2f) * (1f - away * away);
+                        _height[at] = deep > 0f ? top - depth * deep : top - Math.Max(deep, -.6f) * depth * .4f;
+                        water[at] = depth * deep > .03f ? depth * deep : Sand;
+                    }
+                    else
+                    {
+                        float slope = .45f - .37f * sharp * Math.Clamp(inner, 0f, 1f), height = top + .1f + (sharp * Math.Clamp(inner, 0f, 1f)) * .06f * depth + (away - 1f) * half * _metres * slope;
+                        if (_height[at] <= height) continue;
+                        _height[at] = height;
+                        if (sharp * inner > .3f && height < top + depth * .45f) water[at] = Sand;
+                    }
+                }
+            });
+        }
+
+        private static float Ease(float t)
+        {
+            t = Math.Clamp(t, 0f, 1f);
+            return t * t * (3f - 2f * t);
+        }
+
+        // ── boulders ──────────────────────────────────────────────────────────
+
+        /// Puts boulders under cliffs, in steep streams, and here and there on hard ground.
+        private void Boulders(float[] water, bool[] lakes)
+        {
+            const double apart = 6;         // metres
+            if (_metres > 2.5f) return;
+            // How lately something could have fallen here from a cliff.
+            var fall = new byte[_height.Length];
+            int less = (int)Math.Ceiling(255 * _metres / 45);
+            for (int i = _land - 1; i >= 0; i--)
+            {
+                int cell = _order[i];
+                if (_down[cell] == PlanetLand.Nowhere) continue;
+                int next = cell + _offsets[_down[cell]];
+                int here = (_height[cell] - _height[next]) / ((_down[cell] & 1) == 0 ? _metres : _metres * 1.4142f) > 1.1f ? 255 : fall[cell];
+                if (here - less > fall[next]) fall[next] = (byte)(here - less);
+            }
+            // At most one in each square of a grid that's fixed to the planet.
+            double west = _frame.Right(0), north = _frame.Up(0), span = (_size - 1) * _metres;
+            for (long j = (long)Math.Floor((north - span) / apart); j <= (long)Math.Floor(north / apart); j++)
+                for (long i = (long)Math.Floor(west / apart); i <= (long)Math.Floor((west + span) / apart); i++)
+                {
+                    ulong rng = Mix((ulong)i * 0x9E3779B97F4A7C15 ^ (ulong)j * 0xC2B2AE3D27D4EB4F ^ (ulong)(uint)_world.Seed);
+                    float One() => ((rng = Mix(rng)) >> 40) / 16777216f;
+                    float column = (float)(((i + One()) * apart - west) / _metres), row = (float)((north - (j + One()) * apart) / _metres), chance = One(), big = One(), turn = One() * MathF.PI, lean = .7f + .3f * One();
+                    int c = (int)MathF.Round(column), r = (int)MathF.Round(row), at = r * _size + c, edge = (int)(5 / _metres) + 1;
+                    if (c < edge || r < edge || c >= _size - edge || r >= _size - edge || _sea[at] || lakes[at] || _held[at] && water[at] == 0f) continue;
+                    float fallen = fall[at] / 255f, likely = .002f + .5f * fallen * fallen + (_hard[at] > 160 ? .008f : 0f);
+                    if (_flow[at] > .1f)
+                    {
+                        // A stream that drops at least 1 in 25.
+                        int to = at, steps = 0;
+                        while (steps < 12 && _down[to] != PlanetLand.Nowhere) { to += _offsets[_down[to]]; steps++; }
+                        if (steps > 0 && (_level[at] - _level[to]) / (steps * _metres) > .04f) likely += .45f;
+                    }
+                    if (chance > likely) continue;
+                    float radius = (.6f + 2.1f * big * big * big) * (1f + .5f * fallen), high = radius * (.75f + .3f * lean), foot = _height[at] - radius * .25f;
+                    var (sin, cos) = MathF.SinCos(turn);
+                    int reach = (int)MathF.Ceiling(radius / lean / _metres);
+                    for (int y = -reach; y <= reach; y++)
+                        for (int x = -reach; x <= reach; x++)
+                        {
+                            float dx = (c + x - column) * _metres, dy = (r + y - row) * _metres, u = (dx * cos + dy * sin) * lean, v = (dy * cos - dx * sin) / lean, d = (u * u + v * v) / (radius * radius);
+                            int p = at + y * _size + x;
+                            if (d >= 1f || _sea[p] || lakes[p]) continue;
+                            // Flat faces rather than a ball.
+                            float height = foot + high * MathF.Min(MathF.Sqrt(1f - d) * 1.15f, .8f + .15f * u / radius);
+                            if (height <= _height[p]) continue;
+                            float wet = water[p] > 0f ? _height[p] + water[p] - height : 0f;
+                            _height[p] = height;
+                            water[p] = wet > .03f ? wet : Boulder;
+                        }
+                }
+
+            static ulong Mix(ulong v)
+            {
+                v = (v ^ v >> 30) * 0xBF58476D1CE4E5B9;
+                v = (v ^ v >> 27) * 0x94D049BB133111EB;
+                return v ^ v >> 31;
+            }
+        }
+    }
+}
