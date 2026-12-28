@@ -7,6 +7,8 @@
     <LangVersion>latest</LangVersion>
     <AssemblyName>UniverseGen</AssemblyName>
     <RootNamespace>UniverseGen</RootNamespace>
+    <!-- Even in a debug build: unoptimised, a planet's surface takes ten times as long. -->
+    <Optimize>true</Optimize>
   </PropertyGroup>
   <ItemGroup>
     <!-- The service rebuilds systems and chunks it receives over the wire, which have internal constructors. -->
