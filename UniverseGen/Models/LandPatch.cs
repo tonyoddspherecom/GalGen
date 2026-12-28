@@ -3,14 +3,16 @@ using UniverseGen.Generation;
 namespace UniverseGen.Models;
 
 /// <summary>
-/// A square of a planet's land, in more detail than the land it was made from: a <see cref="PlanetLand"/>, or a bigger patch.
-/// Points are by row from the north, and along each row from the west.
+/// A square of a planet's land, in more detail than the land it was made from: a <see cref="PlanetLand"/>, or bigger patches.
+/// Points are by row from the top, and along each row. The first point of one patch comes right after the last one of the patch before it.
 /// </summary>
-public sealed class LandPatch : ILand
+public sealed class LandPatch
 {
+    /// Which square of the planet it is.
+    public LandSquare Square { get; }
     /// Points along each side.
     public int Size { get; }
-    /// Between one point and the next.
+    /// Between one point and the next, on average over the planet.
     public float Metres { get; }
     public float RadiusKm { get; }
     /// Metres above sea level of the solid ground, under any water or ice.
@@ -19,129 +21,114 @@ public sealed class LandPatch : ILand
     public float[] Cover { get; }
     /// How much water runs through, as <see cref="PlanetLand.FlowToByte"/> gives it.
     public byte[] Flow { get; }
-    /// Which of eight ways it runs on, as on a <see cref="CubeGrid"/>; or <see cref="PlanetLand.Nowhere"/> for sea, and where it leaves the patch.
+    /// Which of eight ways it runs on, as on a <see cref="CubeGrid"/>, which at the edges can be off the patch; or <see cref="PlanetLand.Nowhere"/> for sea, and where a trickle sinks into a hollow on the edge.
     public byte[] Downstream { get; }
     public GroundType[] Ground { get; }
     public bool[] Sea { get; }
     /// The land before river beds were cut in it, which is what a smaller patch starts from: it cuts its own.
     internal float[] Uncut { get; }
-    internal PatchFrame Frame { get; }
+    private readonly PatchFrame _frame;
 
     internal LandPatch(PatchFrame frame, float[] heights, float[] cover, byte[] flow, byte[] downstream, GroundType[] ground, bool[] sea, float[] uncut)
     {
-        (Frame, Size, Metres, RadiusKm) = (frame, frame.Size, (float)frame.Metres, (float)(frame.Radius / 1000));
+        (_frame, Square, Size, Metres, RadiusKm) = (frame, frame.Square, frame.Size, (float)frame.Metres, (float)(frame.Radius / 1000));
         (Heights, Cover, Flow, Downstream, Ground, Sea, Uncut) = (heights, cover, flow, downstream, ground, sea, uncut);
     }
 
     /// The direction of a point from the planet's centre, one unit long.
-    public (double X, double Y, double Z) Direction(int point) => Frame.Direction(point % Size, point / Size);
-
-    /// How many tiles of a size this divides into each way, leaving a margin where they'd need to know what's past its edges.
-    public int Tiles(int size, double metres) => (int)((Size - 10) * Frame.Metres / (size * metres));
-
-    double ILand.Metres => Metres;
-
-    (int Cell, float Right, float Down) ILand.Find(double x, double y, double z)
-    {
-        var (column, row) = Frame.Find(x, y, z);
-        int c = Math.Clamp((int)Math.Round(column), 0, Size - 1), r = Math.Clamp((int)Math.Round(row), 0, Size - 1);
-        return (r * Size + c, (float)Math.Clamp(column - c, -.5, .5), (float)Math.Clamp(row - r, -.5, .5));
-    }
-
-    int ILand.Next(int cell, int way)
-    {
-        int column = cell % Size + CubeGrid.Across[way], row = cell / Size + CubeGrid.Down[way];
-        return (uint)column < (uint)Size && (uint)row < (uint)Size ? row * Size + column : -1;
-    }
-
-    (double X, double Y, double Z) ILand.Where(int cell) => Direction(cell);
-    float ILand.Height(int cell) => Uncut[cell];
-    float ILand.Ice(int cell) => Ground[cell] == GroundType.Ice && !Sea[cell] ? Cover[cell] : 0f;
-    bool ILand.Sea(int cell) => Sea[cell];
-    float ILand.Flow(int cell) => PlanetLand.ByteToFlow(Flow[cell]);
-    int ILand.Downstream(int cell) => Downstream[cell];
-    GroundType ILand.Ground(int cell) => Ground[cell];
+    public (double X, double Y, double Z) Direction(int point) => _frame.Direction(point % Size, point / Size);
 }
 
-/// Land that more detailed land can be made from.
+/// Land that more detailed land can be made from. Its cells are those of a <see cref="CubeGrid"/>, or some of them.
 internal interface ILand
 {
     double Metres { get; }
-    /// The cell a direction goes through, and how far from its middle, in cells: along the row and down, from -½ to ½.
-    (int Cell, float Right, float Down) Find(double x, double y, double z);
+    /// Cells along each side of a face.
+    int Total { get; }
+    /// The cell at a place on a face, counted in cells from its corner, and how far from the cell's middle the place is: along the row and down, from -½ to ½.
+    (int Cell, float Right, float Down) Find(int face, double column, double row);
     /// The next cell in one of eight ways, or -1.
     int Next(int cell, int way);
+    /// The cell that water runs on to, or -1.
+    int Onward(int cell);
     (double X, double Y, double Z) Where(int cell);
     float Height(int cell);
     float Ice(int cell);
+    /// Metres above sea level of the top of the lake a cell is in, or NaN.
+    float Lake(int cell);
     bool Sea(int cell);
     float Flow(int cell);
-    int Downstream(int cell);
     GroundType Ground(int cell);
 }
 
-/// <summary>Where a patch is: a square on a flat sheet laid against the planet. The biggest touches it in the middle, with north up, and its parts lie on the same sheet.</summary>
+/// <summary>Where the points of a patch are. Places are in columns and rows of it, with fractions, and can be some way outside it, even past the edge of the face.</summary>
 internal sealed class PatchFrame
 {
+    public LandSquare Square { get; }
     public int Size { get; }
     public double Metres { get; }
-    /// How far east and north the square's middle is of where the sheet touches, in metres.
-    private readonly double _right, _up;
     /// The planet's, in metres.
     public double Radius { get; }
-    public (double X, double Y, double Z) Centre { get; }
-    public (double X, double Y, double Z) East { get; }
-    public (double X, double Y, double Z) North { get; }
+    /// Points along each side of the face, and how many come before this square's first column and row.
+    public double Total { get; }
+    public double Left { get; }
+    public double Top { get; }
 
-    public PatchFrame((double X, double Y, double Z) centre, double radius, int size, double metres)
-    {
-        (Size, Metres, Radius) = (size, metres, radius);
-        double l = Math.Sqrt(centre.X * centre.X + centre.Y * centre.Y + centre.Z * centre.Z);
-        var (x, y, z) = Centre = (centre.X / l, centre.Y / l, centre.Z / l);
-        double flat = Math.Sqrt(x * x + z * z);
-        East = flat < 1e-9 ? (1, 0, 0) : (z / flat, 0, -x / flat);
-        // The centre crossed with east.
-        North = (y * East.Z - z * East.Y, z * East.X - x * East.Z, x * East.Y - y * East.X);
-    }
+    public PatchFrame(LandSquare square, float radiusKm) : this(square, square.Size, radiusKm * 1000.0) { }
 
-    private PatchFrame(PatchFrame sheet, int size, double metres, double right, double up)
+    private PatchFrame(LandSquare square, int size, double radius)
     {
-        (Size, Metres, Radius, Centre, East, North) = (size, metres, sheet.Radius, sheet.Centre, sheet.East, sheet.North);
-        (_right, _up) = (sheet._right + right, sheet._up + up);
+        (Square, Size, Radius, Total, Left, Top) = (square, size, radius, (double)square.Across * size, (double)square.Column * size, (double)square.Row * size);
+        Metres = radius * LandSquare.FaceSide / Total;
     }
 
     /// The same square with a different number of points.
-    public PatchFrame With(int size) => new(this, size, Metres * Size / size, 0, 0);
-    /// Another square on the same sheet, so far east and north of this one's middle, in metres.
-    public PatchFrame Part(int size, double metres, double right, double up) => new(this, size, metres, right, up);
+    public PatchFrame With(int size) => new(Square, size, Radius);
 
-    /// How far east and north of where the sheet touches a column and a row are, in metres.
-    public double Right(double column) => (column + .5 - Size / 2.0) * Metres + _right;
-    public double Up(double row) => (Size / 2.0 - row - .5) * Metres + _up;
+    public (double X, double Y, double Z) Direction(double column, double row) =>
+        CubeGrid.Direction(Square.Face, (Left + column + .5) / Total, (Top + row + .5) / Total);
 
-    /// Metres from the planet's centre to a place on the square, which is flat.
-    public (double X, double Y, double Z) Flat(double column, double row)
+    /// Metres from the planet's centre to a place at sea level.
+    public (double X, double Y, double Z) Place(double column, double row)
     {
-        double e = Right(column), n = Up(row);
-        return (Centre.X * Radius + East.X * e + North.X * n, Centre.Y * Radius + East.Y * e + North.Y * n, Centre.Z * Radius + East.Z * e + North.Z * n);
+        var (x, y, z) = Direction(column, row);
+        return (x * Radius, y * Radius, z * Radius);
     }
 
-    public (double X, double Y, double Z) Direction(double column, double row)
-    {
-        double e = Right(column) / Radius, n = Up(row) / Radius;
-        double x = Centre.X + East.X * e + North.X * n, y = Centre.Y + East.Y * e + North.Y * n, z = Centre.Z + East.Z * e + North.Z * n;
-        double l = Math.Sqrt(x * x + y * y + z * z);
-        return (x / l, y / l, z / l);
-    }
-
-    /// The column and row a direction goes through, with fractions, whether or not they're on the patch.
+    /// The column and row a direction goes through, whether or not they're on the patch.
     public (double Column, double Row) Find(double x, double y, double z)
     {
-        double l = x * Centre.X + y * Centre.Y + z * Centre.Z;
-        if (l < .1) return (-1e9, -1e9);
-        double e = (x * East.X + y * East.Y + z * East.Z) / l * Radius, n = (x * North.X + y * North.Y + z * North.Z) / l * Radius;
-        return ((e - _right) / Metres + Size / 2.0 - .5, Size / 2.0 - .5 - (n - _up) / Metres);
+        var (column, row) = CubeGrid.OnFace(Square.Face, x, y, z);
+        return (column * Total - Left - .5, row * Total - Top - .5);
     }
 
     public bool Holds(double column, double row) => column > -.5 && row > -.5 && column < Size - .5 && row < Size - .5;
+
+    /// How much ground a point stands for, next to the average.
+    public float Area(double column, double row)
+    {
+        var (o, c, r) = (Place(column, row), Place(column + 1, row), Place(column, row + 1));
+        double cx = c.X - o.X, cy = c.Y - o.Y, cz = c.Z - o.Z, rx = r.X - o.X, ry = r.Y - o.Y, rz = r.Z - o.Z;
+        double x = cy * rz - cz * ry, y = cz * rx - cx * rz, z = cx * ry - cy * rx;
+        return (float)(Math.Sqrt(x * x + y * y + z * z) / (Metres * Metres));
+    }
+
+    /// What turns columns and rows into distances on the ground, near the middle of the square: a distance across and one down, in average steps between points.
+    public (float Across, float Lean, float Down) Shape()
+    {
+        double at = Size / 2.0 - .5;
+        var (o, c, r) = (Place(at, at), Place(at + 1, at), Place(at, at + 1));
+        double cx = c.X - o.X, cy = c.Y - o.Y, cz = c.Z - o.Z, rx = r.X - o.X, ry = r.Y - o.Y, rz = r.Z - o.Z;
+        double across = Math.Sqrt(cx * cx + cy * cy + cz * cz), lean = (cx * rx + cy * ry + cz * rz) / across;
+        return ((float)(across / Metres), (float)(lean / Metres), (float)(Math.Sqrt(rx * rx + ry * ry + rz * rz - lean * lean) / Metres));
+    }
+
+    /// What turns metres in any direction into columns and rows, near a place.
+    public ((double X, double Y, double Z) Column, (double X, double Y, double Z) Row) Turner(double column, double row)
+    {
+        var (o, c, r) = (Place(column, row), Place(column + 1, row), Place(column, row + 1));
+        double cx = c.X - o.X, cy = c.Y - o.Y, cz = c.Z - o.Z, rx = r.X - o.X, ry = r.Y - o.Y, rz = r.Z - o.Z;
+        double cc = cx * cx + cy * cy + cz * cz, rr = rx * rx + ry * ry + rz * rz, cr = cx * rx + cy * ry + cz * rz, d = cc * rr - cr * cr;
+        return (((cx * rr - rx * cr) / d, (cy * rr - ry * cr) / d, (cz * rr - rz * cr) / d), ((rx * cc - cx * cr) / d, (ry * cc - cy * cr) / d, (rz * cc - cz * cr) / d));
+    }
 }

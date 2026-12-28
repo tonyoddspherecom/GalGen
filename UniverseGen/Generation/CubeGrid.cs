@@ -70,25 +70,66 @@ public sealed class CubeGrid
         return Index(face, Along(a), Along(b));
     }
 
-    private int Along(double v) => Math.Clamp((int)Exactly(v), 0, Size - 1);
+    private int Along(double v) => Math.Clamp((int)(Unbend(v) * Size), 0, Size - 1);
 
-    /// How many cells along a face a place on it is, with a fraction.
-    private double Exactly(double v)
+    /// How far along a face a place on it is, from 0 to 1, or a little more or less for places past its edges.
+    private static double Unbend(double v)
     {
         // Undoes Bend, by closing in on it.
         double u = v;
         for (int i = 0; i < 6; i++) u -= (Bend(u) - v) / (.7854 + .6438 * u * u);
-        return (u + 1) / 2 * Size;
+        return (u + 1) / 2;
     }
 
-    /// The cell a direction goes through, and how far from its middle, in cells: along the row and down, from -½ to ½.
-    internal (int Cell, float Right, float Down) Find(double x, double y, double z)
+    /// The face a direction goes through, and how far along and down it, from 0 to 1.
+    internal static (int Face, double Column, double Row) Locate(double x, double y, double z)
     {
         double ax = Math.Abs(x), ay = Math.Abs(y), az = Math.Abs(z);
-        var (face, a, b) = ax >= ay && ax >= az ? x > 0 ? (0, -z / ax, -y / ax) : (1, z / ax, -y / ax)
-            : ay >= az ? y > 0 ? (2, x / ay, z / ay) : (3, x / ay, -z / ay)
-            : z > 0 ? (4, x / az, -y / az) : (5, -x / az, -y / az);
-        double column = Exactly(a), row = Exactly(b);
+        int face = ax >= ay && ax >= az ? x > 0 ? 0 : 1 : ay >= az ? y > 0 ? 2 : 3 : z > 0 ? 4 : 5;
+        var (column, row) = OnFace(face, x, y, z);
+        return (face, column, row);
+    }
+
+    /// How far along and down one face a direction goes, even if it's past the edge.
+    internal static (double Column, double Row) OnFace(int face, double x, double y, double z)
+    {
+        var (deep, a, b) = face switch { 0 => (x, -z, -y), 1 => (-x, z, -y), 2 => (y, x, z), 3 => (-y, x, -z), 4 => (z, x, -y), _ => (-z, -x, -y) };
+        // Nowhere near the face.
+        if (deep < .1) return (-1e3, -1e3);
+        return (Unbend(a / deep), Unbend(b / deep));
+    }
+
+    /// The direction from the planet's centre to a place on a face, one unit long.
+    internal static (double X, double Y, double Z) Direction(int face, double column, double row)
+    {
+        double a = Bend(column * 2 - 1), b = Bend(row * 2 - 1), l = 1 / Math.Sqrt(1 + a * a + b * b);
+        a *= l;
+        b *= l;
+        return face switch { 0 => (l, -b, -a), 1 => (-l, -b, a), 2 => (a, l, b), 3 => (a, -l, -b), 4 => (a, -b, l), _ => (-a, -b, -l) };
+    }
+
+    /// The cell that a column and row are, on a face with so many each way, when either may be past the edge; or face -1 when both are.
+    internal static (int Face, int Column, int Row) Wrap(int face, int column, int row, int across)
+    {
+        bool offColumn = (uint)column >= (uint)across, offRow = (uint)row >= (uint)across;
+        if (!offColumn && !offRow) return (face, column, row);
+        if (offColumn && offRow) return (-1, 0, 0);
+        // How far past the edge, and then the same way in from it on the next face. Nearer than that, it's only a hair over.
+        const double hair = 1e-9;
+        double c = offColumn ? column < 0 ? -hair : 1 + hair : (column + .5) / across, r = offRow ? row < 0 ? -hair : 1 + hair : (row + .5) / across;
+        var (x, y, z) = Direction(face, c, r);
+        var (to, toC, toR) = Locate(x, y, z);
+        int past = offColumn ? column < 0 ? -1 - column : column - across : row < 0 ? -1 - row : row - across;
+        int nextC = Math.Clamp((int)(toC * across), 0, across - 1), nextR = Math.Clamp((int)(toR * across), 0, across - 1);
+        if (toC < 1e-6) nextC += past; else if (toC > 1 - 1e-6) nextC -= past; else if (toR < 1e-6) nextR += past; else nextR -= past;
+        return (to, nextC, nextR);
+    }
+
+    internal static (int Face, int Column, int Row) Step(int face, int column, int row, int way, int across) => Wrap(face, column + Across[way], row + Down[way], across);
+
+    /// The cell at a place on a face, counted in cells from its corner, and how far from the cell's middle the place is: along the row and down, from -½ to ½.
+    internal (int Cell, float Right, float Down) Find(int face, double column, double row)
+    {
         int c = Math.Clamp((int)column, 0, Size - 1), r = Math.Clamp((int)row, 0, Size - 1);
         return (Index(face, c, r), (float)Math.Clamp(column - c - .5, -.5, .5), (float)Math.Clamp(row - r - .5, -.5, .5));
     }

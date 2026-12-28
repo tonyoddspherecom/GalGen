@@ -30,14 +30,16 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     public GroundType[] Ground { get; } = ground;
 
     double ILand.Metres => RadiusKm * 1000.0 * Math.Sqrt(4 * Math.PI / Grid.Count);
-    (int Cell, float Right, float Down) ILand.Find(double x, double y, double z) => Grid.Find(x, y, z);
+    int ILand.Total => Grid.Size;
+    float ILand.Lake(int cell) => Ground[cell] == GroundType.Water && Heights[cell] + Cover[cell] > 0 && Cover[cell] > 0 && !((ILand)this).Sea(cell) ? Heights[cell] + Cover[cell] : float.NaN;
+    (int Cell, float Right, float Down) ILand.Find(int face, double column, double row) => Grid.Find(face, column, row);
     int ILand.Next(int cell, int way) => Grid.Next(cell, way);
     (double X, double Y, double Z) ILand.Where(int cell) => Grid.Direction(cell);
     float ILand.Height(int cell) => Heights[cell];
     float ILand.Ice(int cell) => Ground[cell] == GroundType.Ice && Downstream[cell] != Nowhere ? Cover[cell] : 0f;
     bool ILand.Sea(int cell) => Downstream[cell] == Nowhere;
     float ILand.Flow(int cell) => ByteToFlow(Flow[cell]);
-    int ILand.Downstream(int cell) => Downstream[cell];
+    int ILand.Onward(int cell) => Downstream[cell] == Nowhere ? -1 : Grid.Next(cell, Downstream[cell]);
     GroundType ILand.Ground(int cell) => Ground[cell];
 
     /// <summary>Cubic metres a second, in steps of about a tenth, from .01 to a hundred times the Amazon.</summary>

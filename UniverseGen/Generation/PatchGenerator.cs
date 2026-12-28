@@ -13,33 +13,37 @@ namespace UniverseGen.Generation;
 /// </summary>
 public sealed partial class PatchGenerator
 {
+    /// <summary>Makes a square from a whole planet.</summary>
     /// <param name="planet">The planet that <paramref name="from"/> is of.</param>
-    /// <param name="from">The land to start from.</param>
-    /// <param name="centre">The direction of the middle of the square from the planet's centre.</param>
-    /// <param name="size">Points along each side: a power of two, at least 128.</param>
-    /// <param name="metres">Between one point and the next.</param>
-    public LandPatch Generate(StarSystemBody planet, PlanetLand from, (double X, double Y, double Z) centre, int size, double metres, int passes = 4, int threads = 1, CancellationToken cancellationToken = default) =>
-        Make(planet, from, new PatchFrame(centre, from.RadiusKm * 1000.0, size, metres), passes, threads, cancellationToken);
+    public LandPatch Generate(StarSystemBody planet, PlanetLand from, LandSquare square, int passes = 4, int threads = 1, CancellationToken cancellationToken = default) =>
+        Make(planet, from, from.RadiusKm, square, passes, threads, cancellationToken);
 
-    /// <summary>One of the tiles that a square divides into, as <see cref="LandPatch.Tiles"/> counts them. Tiles meet: land and rivers carry on from each to the next.</summary>
-    /// <param name="column">Which tile, from the west.</param>
-    /// <param name="row">Which tile, from the north.</param>
-    public LandPatch Generate(StarSystemBody planet, LandPatch from, int column, int row, int size, double metres, int passes = 4, int threads = 1, CancellationToken cancellationToken = default)
+    /// <summary>Makes a square from bigger ones. Squares meet: land and rivers carry on from each to the next, whichever bigger ones they're in.</summary>
+    /// <param name="planet">The planet that <paramref name="from"/> are of.</param>
+    /// <param name="from">The bigger squares: at least those that <see cref="LandSquare.Needs"/> gives.</param>
+    public LandPatch Generate(StarSystemBody planet, IReadOnlyCollection<LandPatch> from, LandSquare square, int passes = 4, int threads = 1, CancellationToken cancellationToken = default)
     {
-        int tiles = from.Tiles(size, metres);
-        if ((uint)column >= (uint)tiles) throw new ArgumentOutOfRangeException(nameof(column), $"There are {tiles} tiles each way.");
-        if ((uint)row >= (uint)tiles) throw new ArgumentOutOfRangeException(nameof(row), $"There are {tiles} tiles each way.");
-        double side = size * metres, middle = (tiles - 1) / 2.0;
-        return Make(planet, from, from.Frame.Part(size, metres, (column - middle) * side, (middle - row) * side), passes, threads, cancellationToken);
+        if (from.Count == 0) throw new ArgumentException("There must be land to start from.", nameof(from));
+        LandPatch like = from.First();
+        Check(square, like.Metres, like.RadiusKm);
+        return Make(planet, new LandMosaic(square, from), like.RadiusKm, square, passes, threads, cancellationToken);
     }
 
-    private static LandPatch Make(StarSystemBody planet, ILand from, PatchFrame frame, int passes, int threads, CancellationToken cancellationToken)
+    private static void Check(LandSquare square, double metres, float radiusKm)
     {
-        var (size, metres) = (frame.Size, frame.Metres);
-        if (size < 128 || size > 16384 || !int.IsPow2(size)) throw new ArgumentOutOfRangeException(nameof(size), "Must be a power of two, from 128 to 16384.");
+        if (!square.IsValid) throw new ArgumentOutOfRangeException(nameof(square), "There's no such square.");
+        if (square.Size < 128 || square.Size > 16384 || !int.IsPow2(square.Size)) throw new ArgumentOutOfRangeException(nameof(square), "Its size must be a power of two, from 128 to 16384.");
+        if (square.Metres(radiusKm) >= metres * .99) throw new ArgumentOutOfRangeException(nameof(square), "Must be finer than the land it's made from.");
+    }
+
+    private static LandPatch Make(StarSystemBody planet, ILand from, float radiusKm, LandSquare square, int passes, int threads, CancellationToken cancellationToken)
+    {
+        Check(square, from.Metres, radiusKm);
+        int size = square.Size;
         ArgumentOutOfRangeException.ThrowIfLessThan(passes, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(threads, 1);
-        if (!(metres > 0) || metres >= from.Metres) throw new ArgumentOutOfRangeException(nameof(metres), "Must be finer than the land it's made from.");
+        var frame = new PatchFrame(square, radiusKm);
+        double metres = frame.Metres;
         var world = new WorldGenerator.World(planet);
         Work? work = null;
         for (int s = 128; s <= size; s *= 2)
@@ -49,6 +53,7 @@ public sealed partial class PatchGenerator
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 work.Route();
+                work.Drain();
                 work.Collect();
                 work.Wear();
                 work.Creep();
@@ -57,6 +62,7 @@ public sealed partial class PatchGenerator
         }
         cancellationToken.ThrowIfCancellationRequested();
         work!.Route();
+        if (work.Breach()) work.Route();
         work.FillPuddles();
         work.Route();
         work.Collect();
@@ -85,12 +91,15 @@ public sealed partial class PatchGenerator
         private readonly byte[] _down;
         private readonly byte[] _hard;          // how hard the rock is
         private readonly bool[] _sea, _outlet;
+        private readonly float[] _stand;        // how high the bigger land's lakes stand, or NaN
         private readonly int[] _edge;           // the bigger land's cells along each side: top, bottom, left, right
         private int[] _order = [];
         private int _land;
         private readonly float[] _runoff;       // metres a year, for each row and column of a coarse grid
         private const int Coarse = 33;
         private readonly List<(int Cell, float Flow)> _in = [];
+        /// Where streams come in, and where trickles sink.
+        private readonly HashSet<int> _streams = [], _sunk = [];
 
         public Work(WorldGenerator.World world, ILand from, PatchFrame frame, double finest, int threads, Work? coarser)
         {
@@ -98,6 +107,7 @@ public sealed partial class PatchGenerator
             _steeper = (float)Math.Pow(finest / 25, -.12);
             _finest = finest;
             (_world, _from, _frame, _size, _threads, _metres) = (world, from, frame, frame.Size, threads, (float)frame.Metres);
+            _shape = frame.Shape();
             int count = _size * _size;
             for (int way = 0; way < CubeGrid.Ways; way++) _offsets[way] = CubeGrid.Down[way] * _size + CubeGrid.Across[way];
             _rise = new float[count];
@@ -110,13 +120,16 @@ public sealed partial class PatchGenerator
             _held = new bool[count];
             _led = new byte[count];
             _outlet = new bool[count];
+            _stand = new float[count];
             _edge = new int[_size * 4];
             _runoff = new float[Coarse * Coarse];
             for (int j = 0; j < Coarse; j++)
                 for (int i = 0; i < Coarse; i++)
                 {
-                    var (x, y, z) = frame.Direction(i * (_size - 1.0) / (Coarse - 1), j * (_size - 1.0) / (Coarse - 1));
-                    _runoff[j * Coarse + i] = LandGenerator.RunoffOf(world.RainAt((float)x, (float)y, (float)z));
+                    double column = i * (_size - 1.0) / (Coarse - 1), row = j * (_size - 1.0) / (Coarse - 1);
+                    var (x, y, z) = frame.Direction(column, row);
+                    // Points aren't all the same distance apart, so they don't all catch as much.
+                    _runoff[j * Coarse + i] = LandGenerator.RunoffOf(world.RainAt((float)x, (float)y, (float)z)) * frame.Area(column, row);
                 }
             Parallel.For(0, _size, Limit, row => { Lie(row); Rock(row); });
             Valleys();
@@ -124,7 +137,7 @@ public sealed partial class PatchGenerator
             Parallel.For(0, _size, Limit, row =>
             {
                 for (int cell = row * _size, end = cell + _size; cell < end; cell++)
-                    _height[cell] = coarser == null || _sea[cell] || _held[cell] ? _rise[cell] : Math.Max(_rise[cell] - coarser.Worn(cell % _size, row), .02f);
+                    _height[cell] = coarser == null || _sea[cell] || _held[cell] || Stands(cell) ? _rise[cell] : Math.Max(_rise[cell] - coarser.Worn(cell % _size, row), .02f);
             });
             Settle();
             Edges();
@@ -145,11 +158,14 @@ public sealed partial class PatchGenerator
         private void Lie(int row)
         {
             var rough = new float[_size];
-            var (east, north) = Bends(row);
+            var shore = new float[_size];
+            var line = new Line(_frame, row);
+            var (columns, rows) = Bends(line);
+            Span<float> beside = stackalloc float[CubeGrid.Ways];
             Span<float> weights = stackalloc float[9];
             for (int i = 0; i < _size; i++)
             {
-                var (cell, right, down) = Under(i, row, east, north);
+                var (cell, right, down) = Under(i, row, columns, rows);
                 if (row == 0) _edge[i] = cell;
                 if (row == _size - 1) _edge[_size + i] = cell;
                 if (i == 0) _edge[_size * 2 + row] = cell;
@@ -160,15 +176,31 @@ public sealed partial class PatchGenerator
                 (weights[0], weights[1], weights[2], weights[3], weights[4], weights[5], weights[6], weights[7], weights[8]) =
                     (r * c, r * b, m * b, l * b, l * c, l * t, m * t, r * t, m * c);
                 float here = _from.Height(cell), height = here * weights[8], river = River(cell) * weights[8], across = 0f, along = 0f;
+                int corner = -1;
                 for (int way = 0; way < CubeGrid.Ways; way++)
                 {
                     int next = _from.Next(cell, way);
-                    float h = next < 0 ? here : _from.Height(next);
+                    if (next < 0) corner = way;
+                    else beside[way] = _from.Height(next);
+                }
+                // Where only three faces meet, the middle of the three stands in for the fourth.
+                if (corner >= 0) beside[corner] = (here + beside[corner + 1 & 7] + beside[corner + 7 & 7]) / 3f;
+                for (int way = 0; way < CubeGrid.Ways; way++)
+                {
+                    int next = _from.Next(cell, way);
+                    float h = beside[way];
                     height += h * weights[way];
                     if (next >= 0) river += River(next) * weights[way];
                     across += h * CubeGrid.Across[way];
                     along += h * CubeGrid.Down[way];
                 }
+                // Lakes reach as far as their part of what's mixed here. They stand at one level, whichever square sees them.
+                float lake = _from.Lake(cell), part = float.IsNaN(lake) ? 0f : weights[8];
+                for (int way = 0; way < CubeGrid.Ways; way++)
+                    if (_from.Next(cell, way) is var n && n >= 0 && _from.Lake(n) is var other && !float.IsNaN(other)) { part += weights[way]; lake = float.IsNaN(lake) ? other : Math.Max(lake, other); }
+                _stand[row * _size + i] = part > .2f ? lake : float.NaN;
+                // Its shores hold it in, and slope away from it.
+                shore[i] = part is > 0f and <= .2f ? lake - (1f - part / .2f) * .02f * (float)_from.Metres : float.MinValue;
                 float slope = MathF.Sqrt(across * across + along * along) / (6f * (float)_from.Metres);
                 _rise[row * _size + i] = height;
                 // Steep land is rugged; valley floors, plains by the sea, and the sea's bed are smoother.
@@ -181,76 +213,108 @@ public sealed partial class PatchGenerator
                 double length = Math.Pow(2, power);
                 if (length < _metres * 2.5) break;
                 float strength = (float)(length * Math.Pow(length / (_from.Metres * 2.5), .22));
-                AddNoise(row, length, _world.Seed + 200 + power * 7919, rough, strength, _rise, row * _size);
+                AddNoise(line, length, _world.Seed + 200 + power * 7919, rough, strength, _rise, row * _size);
             }
+            for (int i = 0; i < _size; i++) _rise[row * _size + i] = Math.Max(_rise[row * _size + i], shore[i]);
         }
 
         private void Rock(int row)
         {
+            var line = new Line(_frame, row);
             float[] one = new float[_size], hard = new float[_size];
             Array.Fill(one, 1f);
             foreach (var (length, strength) in new[] { (2600.0, .6f), (900.0, .5f), (260.0, .3f) })
-                if (length > _metres * 2.5) AddNoise(row, length, _world.Seed + 121 + (int)length, one, strength, hard, 0);
+                if (length > _metres * 2.5) AddNoise(line, length, _world.Seed + 131 + (int)length, one, strength, hard, 0);
             for (int i = 0; i < _size; i++) _hard[row * _size + i] = (byte)Math.Clamp(128f + hard[i] * 200f, 0f, 255f);
         }
 
         /// How much of a river a cell of the bigger land has in it: 0 for none, 1 for a great one.
         private float River(int cell) => _from.Sea(cell) ? 0f : Math.Clamp((MathF.Log10(_from.Flow(cell) + .01f) + 1.3f) * .4f, 0f, 1.2f);
 
+        /// Where a row's points are, in metres from the planet's centre. A planet is so big that eight points at a time are as good as in a straight line.
+        private sealed class Line
+        {
+            public readonly (double X, double Y, double Z)[] At;
+            public readonly ((double X, double Y, double Z) Column, (double X, double Y, double Z) Row)[] Turn;
+
+            public Line(PatchFrame frame, double row)
+            {
+                int parts = frame.Size / 8;
+                At = new (double, double, double)[parts + 1];
+                Turn = new ((double, double, double), (double, double, double))[parts];
+                for (int i = 0; i <= parts; i++) At[i] = frame.Place(i * 8, row);
+                for (int i = 0; i < parts; i++) Turn[i] = frame.Turner(i * 8 + 3.5, row);
+            }
+        }
+
         /// Smooth noise with features of one length, in metres. It's fixed to the planet, not the square. A planet has too many metres for a float,
         /// so whole features are counted from its centre as integers.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private void AddNoise(int row, double length, int seed, float[] by, float strength, float[] to, int start)
+        private void AddNoise(Line line, double length, int seed, float[] by, float strength, float[] to, int start)
         {
-            double often = 1 / length, up = _frame.Up(row), left = _frame.Right(0);
-            var (c, e, n) = (_frame.Centre, _frame.East, _frame.North);
-            double x = (c.X * _frame.Radius + n.X * up + e.X * left) * often, y = (c.Y * _frame.Radius + n.Y * up + e.Y * left) * often, z = (c.Z * _frame.Radius + n.Z * up + e.Z * left) * often;
-            double fx = Math.Floor(x), fy = Math.Floor(y), fz = Math.Floor(z);
-            var (ox, oy, oz) = (Vector256.Create((int)fx), Vector256.Create((int)fy), Vector256.Create((int)fz));
-            V steps = Vector256.Create(0f, 1f, 2f, 3f, 4f, 5f, 6f, 7f) * (float)(_metres * often);
+            double often = 1 / length;
+            V steps = Vector256.Create(0f, 1f, 2f, 3f, 4f, 5f, 6f, 7f) * .125f;
             for (int i = 0; i < _size; i += 8)
             {
-                V along = steps + Vector256.Create((float)(i * (_metres * often)));
-                V noise = SphereNoise.NoiseFrom(ox, oy, oz, along * (float)e.X + Vector256.Create((float)(x - fx)), along * (float)e.Y + Vector256.Create((float)(y - fy)),
-                    along * (float)e.Z + Vector256.Create((float)(z - fz)), seed);
+                var (a, b) = (line.At[i >> 3], line.At[(i >> 3) + 1]);
+                double x = a.X * often, y = a.Y * often, z = a.Z * often, fx = Math.Floor(x), fy = Math.Floor(y), fz = Math.Floor(z);
+                V noise = SphereNoise.NoiseFrom(Vector256.Create((int)fx), Vector256.Create((int)fy), Vector256.Create((int)fz),
+                    steps * (float)((b.X - a.X) * often) + Vector256.Create((float)(x - fx)), steps * (float)((b.Y - a.Y) * often) + Vector256.Create((float)(y - fy)),
+                    steps * (float)((b.Z - a.Z) * often) + Vector256.Create((float)(z - fz)), seed);
                 int at = start + i;
                 (Vector256.Create(to, at) + noise * Vector256.Create(by, i) * strength).CopyTo(to, at);
             }
         }
 
-        /// How far to one side to look, in metres, for what's under each point of a row. The bigger land's valleys can only run eight ways, and this bends them.
-        private (float[] East, float[] North) Bends(int row)
+        /// How far to one side to look, in columns and rows, for what's under each point of a row. The bigger land's valleys can only run eight ways, and this bends them.
+        /// It's worked out as a direction through the planet, as faces don't agree on which way is along.
+        private (float[] Columns, float[] Rows) Bends(Line line)
         {
             var one = new float[_size];
             Array.Fill(one, 1f);
-            float[] east = new float[_size], north = new float[_size];
+            float[] x = new float[_size], y = new float[_size], z = new float[_size];
             for (int octave = 0; octave < 3; octave++)
             {
                 double length = _from.Metres * 5 / (1 << octave);
                 float strength = (float)(_from.Metres * 2.4 / (1 << octave));
-                AddNoise(row, length, _world.Seed + 101 + octave, one, strength, east, 0);
-                AddNoise(row, length, _world.Seed + 111 + octave, one, strength, north, 0);
+                AddNoise(line, length, _world.Seed + 101 + octave, one, strength, x, 0);
+                AddNoise(line, length, _world.Seed + 111 + octave, one, strength, y, 0);
+                AddNoise(line, length, _world.Seed + 121 + octave, one, strength, z, 0);
             }
-            return (east, north);
+            for (int i = 0; i < _size; i++)
+            {
+                var (c, r) = line.Turn[i >> 3];
+                (x[i], y[i]) = ((float)(x[i] * c.X + y[i] * c.Y + z[i] * c.Z), (float)(x[i] * r.X + y[i] * r.Y + z[i] * r.Z));
+            }
+            return (x, y);
         }
 
         /// Bends for a single place, on the square or near it.
-        private (double East, double North) BendAt(double column, double row)
+        private (double Columns, double Rows) BendAt(double column, double row)
         {
-            double east = 0, north = 0;
+            double x = 0, y = 0, z = 0;
             for (int octave = 0; octave < 3; octave++)
             {
                 double length = _from.Metres * 5 / (1 << octave), strength = _from.Metres * 2.4 / (1 << octave);
-                east += Spot(column, row, length, _world.Seed + 101 + octave) * strength;
-                north += Spot(column, row, length, _world.Seed + 111 + octave) * strength;
+                x += Spot(column, row, length, _world.Seed + 101 + octave) * strength;
+                y += Spot(column, row, length, _world.Seed + 111 + octave) * strength;
+                z += Spot(column, row, length, _world.Seed + 121 + octave) * strength;
             }
-            return (east, north);
+            var (c, r) = _frame.Turner(column, row);
+            return (x * c.X + y * c.Y + z * c.Z, x * r.X + y * r.Y + z * r.Z);
         }
 
-        private (int Cell, float Right, float Down) Under(int column, int row, float[] east, float[] north)
+        private (int Cell, float Right, float Down) Under(int column, int row, float[] columns, float[] rows)
         {
-            var (x, y, z) = _frame.Direction(column + east[column] / _metres, row - north[column] / _metres);
-            return _from.Find(x, y, z);
+            double c = (_frame.Left + column + columns[column] + .5) / _frame.Total, r = (_frame.Top + row + rows[column] + .5) / _frame.Total;
+            int face = _frame.Square.Face;
+            if (!(c >= 0 && r >= 0 && c < 1 && r < 1))
+            {
+                // Past the edge of the face, on another.
+                var (x, y, z) = CubeGrid.Direction(face, c, r);
+                (face, c, r) = CubeGrid.Locate(x, y, z);
+            }
+            return _from.Find(face, c * _from.Total, r * _from.Total);
         }
 
         /// How much this one wore away at a point of one twice the size.
@@ -280,6 +344,10 @@ public sealed partial class PatchGenerator
                 for (int way = 0; way < CubeGrid.Ways; way += 2)
                     if (Next(cell, way) is var n && n >= 0 && !_sea[n] && _rise[n] < 0f) { _sea[n] = true; queue.Enqueue(n); }
         }
+
+        /// Whether a place is under one of the bigger land's lakes.
+        private bool Stands(int cell) => _rise[cell] < _stand[cell];
+        private float Surface(int cell) => _stand[cell] > _height[cell] ? _stand[cell] : _height[cell];
 
         /// How many points in from the edges the land is settled.
         private int Strip => Math.Clamp((int)(_from.Metres * 12 / _metres), 4, _size / 8);
@@ -350,13 +418,14 @@ public sealed partial class PatchGenerator
             Lead(gates);
             for (int cell = 0; cell < _led.Length; cell++) if (_led[cell] != PlanetLand.Nowhere) _outlet[cell] = false;
             foreach (var (cell, inward) in gates) if (!inward && _led[cell] == PlanetLand.Nowhere) _outlet[cell] = true;
-            foreach (var (cell, inward) in gates) if (inward) _outlet[cell] = false;
+            // A small stream can come in right where a river leaves, as that's the lowest place. The river still has to leave.
+            foreach (var (cell, inward) in gates) if (inward && !_off.ContainsKey(cell)) { _outlet[cell] = false; _streams.Add(cell); }
             bool any = false;
             foreach (bool outlet in _outlet) any |= outlet;
             if (!any && lowest >= 0) _outlet[lowest] = true;
         }
 
-        private int Onward(int cell) => _from.Downstream(cell) is var way && way == PlanetLand.Nowhere ? -1 : _from.Next(cell, way);
+        private int Onward(int cell) => _from.Onward(cell);
 
         private bool Inside(int parent, out double column, out double row)
         {
@@ -366,9 +435,9 @@ public sealed partial class PatchGenerator
             (column, row) = (c, r);
             for (int i = 0; i < 12; i++)
             {
-                var (east, north) = BendAt(column, row);
-                column += (c - east / _metres - column) * .7;
-                row += (r + north / _metres - row) * .7;
+                var (columns, rows) = BendAt(column, row);
+                column += (c - columns - column) * .7;
+                row += (r - rows - row) * .7;
             }
             return _frame.Holds(column, row);
         }
@@ -395,7 +464,7 @@ public sealed partial class PatchGenerator
                 bool shore = false;
                 for (int way = 0; way < CubeGrid.Ways && !shore; way++) shore = Next(cell, way) is var n && n >= 0 && _sea[n];
                 if (!shore && !_outlet[cell]) continue;
-                _level[cell] = shore ? Math.Max(_height[cell], .01f) : _height[cell];
+                _level[cell] = shore ? Math.Max(Surface(cell), .01f) : Surface(cell);
                 state[cell] |= Reached;
                 heap.Push(_level[cell], cell);
             }
@@ -425,7 +494,7 @@ public sealed partial class PatchGenerator
                         state[next] |= Reached;
                         uint chance = (uint)next * 2654435761u;
                         // Never so little that a float this high can't tell the difference.
-                        _level[next] = Math.Max(_height[next], level + Math.Max(rise, level * 2.5e-7f) * (1f + (chance >> 24) * .02f) + 1e-5f);
+                        _level[next] = Math.Max(Surface(next), level + Math.Max(rise, level * 2.5e-7f) * (1f + (chance >> 24) * .02f) + 1e-5f);
                         heap.Push(_level[next], next);
                     }
                 }
@@ -482,6 +551,12 @@ public sealed partial class PatchGenerator
             for (int i = 0; i < _land; i++)
             {
                 int cell = _order[i], way = _down[cell];
+                if (Stands(cell))
+                {
+                    _height[cell] = _rise[cell];
+                    _level[cell] = way == PlanetLand.Nowhere ? _stand[cell] : Math.Max(_stand[cell], _level[cell + _offsets[way]] + 1e-5f);
+                    continue;
+                }
                 if (way == PlanetLand.Nowhere) { _level[cell] = _height[cell] = Math.Min(_height[cell], _rise[cell]); continue; }
                 int next = cell + _offsets[way];
                 float below = _level[next], metres = (way & 1) == 0 ? _metres : _metres * 1.4142f;
@@ -524,7 +599,7 @@ public sealed partial class PatchGenerator
                 {
                     for (int cell = row * _size + 1, end = cell + _size - 2; cell < end; cell++)
                     {
-                        if (_sea[cell] || _held[cell] || _flow[cell] > spring) continue;
+                        if (_sea[cell] || _held[cell] || Stands(cell) || _flow[cell] > spring) continue;
                         float h = before[cell], l = before[cell - 1], r = before[cell + 1], u = before[cell - _size], d = before[cell + _size];
                         float steep = Math.Max(MathF.Abs(r - l), MathF.Abs(d - u)) / (2f * _metres);
                         _height[cell] = h + ((l + r + u + d) * .25f - h) * (steep < .8f ? .7f : .15f);
@@ -532,6 +607,137 @@ public sealed partial class PatchGenerator
                 });
             }
         }
+
+        /// Hollows on the edge can't be filled, as the square over the edge wouldn't know how high. So the trickles that run into them sink there,
+        /// unless a stream comes in: see Breach.
+        public void Drain()
+        {
+            foreach (var (from, to, step) in Hollows())
+            {
+                bool stream = false;
+                for (int cell = from; cell != to + step; cell += step) stream |= _streams.Contains(cell) || _led[cell] != PlanetLand.Nowhere;
+                if (stream) continue;
+                for (int cell = from; cell != to + step; cell += step) if (Lowest(cell, step)) Sink(cell);
+            }
+        }
+
+        /// The stretches of the edges where water would stand, but not in a lake: their first and last points, and how far it is from one to the next.
+        private List<(int From, int To, int Step)> Hollows()
+        {
+            float least = _metres * .002f + .02f;
+            var hollows = new List<(int, int, int)>();
+            foreach (var (start, step) in new[] { (0, 1), ((_size - 1) * _size, 1), (0, _size), (_size - 1, _size) })
+            {
+                int from = -1;
+                for (int i = 0; i <= _size; i++)
+                {
+                    int cell = start + i * step;
+                    if (i < _size && !_sea[cell] && !Stands(cell) && _level[cell] > _height[cell] + least) { if (from < 0) from = cell; continue; }
+                    if (from >= 0) hollows.Add((from, cell - step, step));
+                    from = -1;
+                }
+            }
+            return hollows;
+        }
+
+        private bool Lowest(int cell, int step)
+        {
+            int along = step == 1 ? cell & (_size - 1) : cell / _size;
+            return (along == 0 || _height[cell - step] > _height[cell]) && (along == _size - 1 || _height[cell + step] >= _height[cell]);
+        }
+
+        private void Sink(int cell)
+        {
+            _outlet[cell] = true;
+            _sunk.Add(cell);
+        }
+
+        /// Cuts ways out for the streams that come in at hollows on the edge, and for lakes that would stand higher than they do in the bigger land.
+        public bool Breach()
+        {
+            bool any = false;
+            // Only trickles sink. If a real stream has come of one, it has to find a way out.
+            foreach (int cell in _sunk.Where(cell => _flow[cell] > Least * .2f).ToArray())
+            {
+                any = true;
+                _sunk.Remove(cell);
+                _outlet[cell] = false;
+                _streams.Add(cell);
+            }
+            if (any) Route();
+            foreach (var (from, to, step) in Hollows())
+            {
+                bool river = false;
+                for (int cell = from; cell != to + step; cell += step) river |= _led[cell] != PlanetLand.Nowhere;
+                for (int cell = from; cell != to + step; cell += step)
+                    if (Lowest(cell, step))
+                    {
+                        any = true;
+                        // Rivers always get through.
+                        float most = river ? float.MaxValue : _streams.Contains(cell) ? _metres * .3f + 3f : _metres * .1f + 1f;
+                        if (!Cut(cell, _height[cell], most) && !river) Sink(cell);
+                    }
+            }
+            var seen = new bool[_height.Length];
+            var lake = new Stack<int>();
+            for (int i = 0; i < _land; i++)
+            {
+                int first = _order[i];
+                if (seen[first] || !Stands(first)) continue;
+                seen[first] = true;
+                lake.Push(first);
+                while (lake.TryPop(out int cell))
+                    for (int way = 0; way < CubeGrid.Ways; way++)
+                        if (Next(cell, way) is var n && n >= 0 && !seen[n] && Stands(n)) { seen[n] = true; lake.Push(n); }
+                // The first that water from outside reaches is where it runs out.
+                if (_level[first] > _stand[first] + .05f) any |= Cut(first, _stand[first], float.MaxValue);
+            }
+            return any;
+        }
+
+        /// Cuts the easiest way out for water from a place, to somewhere lower, if it needn't be cut deeper than it may be. The edges stay as they are.
+        private bool Cut(int start, float height, float most)
+        {
+            var from = new Dictionary<int, int>();
+            var costs = new Dictionary<int, float> { [start] = 0f };
+            var queue = new PriorityQueue<int, float>();
+            queue.Enqueue(start, 0f);
+            // Trickles don't go far for it.
+            int end = -1, far = most < float.MaxValue ? 20_000 : 400_000;
+            var done = new HashSet<int>();
+            while (end < 0 && done.Count < far && queue.TryDequeue(out int cell, out _))
+            {
+                if (!done.Add(cell)) continue;
+                for (int side = 0; side < CubeGrid.Ways; side++)
+                {
+                    int next = Next(cell, side);
+                    if (next < 0 || done.Contains(next)) continue;
+                    // Lower ground in the same hollow is no way out: water has to get past what holds it in.
+                    bool lower = _sea[next] || _level[next] < height;
+                    if (!lower && (OnEdge(next) || _height[next] > height + most)) continue;
+                    float cost = costs[cell] + (Math.Max(_height[next] - height, 0f) + _metres * .02f) * ((side & 1) == 0 ? 1f : 1.4142f);
+                    if (costs.TryGetValue(next, out float known) && known <= cost) continue;
+                    (costs[next], from[next]) = (cost, cell);
+                    if (lower) { end = next; break; }
+                    queue.Enqueue(next, cost);
+                }
+            }
+            if (end < 0) return false;
+            var way = new List<int>();
+            for (int cell = from[end]; cell != start; cell = from[cell]) way.Add(cell);
+            way.Reverse();
+            foreach (int cell in way)
+            {
+                height -= _metres * 1e-5f;
+                if (Stands(cell)) continue;
+                _height[cell] = Math.Min(_height[cell], Math.Max(height, .02f));
+                for (int side = 0; side < CubeGrid.Ways; side++)
+                    if (Next(cell, side) is var n && n >= 0 && !OnEdge(n) && !_sea[n] && !Stands(n)) _height[n] = Math.Min(_height[n], Math.Max(height, .02f) + _metres * .5f);
+            }
+            return true;
+        }
+
+        private bool OnEdge(int cell) => (cell & (_size - 1)) is var column && (column == 0 || column == _size - 1 || cell < _size || cell >= _height.Length - _size);
 
         /// Fills hollows too small to hold a lake for long.
         public void FillPuddles()
@@ -552,7 +758,9 @@ public sealed partial class PatchGenerator
                     for (int way = 0; way < CubeGrid.Ways; way++)
                         if (Next(pond[k], way) is var n && n >= 0 && !seen[n] && !_sea[n] && _level[n] > _height[n]) { seen[n] = true; pond.Add(n); }
                 }
-                if (pond.Count < smallest || deepest < 1f) foreach (int cell in pond) _height[cell] = _level[cell];
+                bool known = false;
+                foreach (int cell in pond) known |= Stands(cell);
+                if (!known && (pond.Count < smallest || deepest < 1f)) foreach (int cell in pond) _height[cell] = _level[cell];
             }
         }
 
@@ -571,13 +779,13 @@ public sealed partial class PatchGenerator
             var ground = new GroundType[count];
             Parallel.For(0, _size, Limit, row =>
             {
-                var (east, north) = Bends(row);
+                var (columns, rows) = Bends(new Line(_frame, row));
                 for (int column = 0; column < _size; column++)
                 {
                     int cell = row * _size + column;
                     flow[cell] = _sea[cell] ? (byte)0 : PlanetLand.FlowToByte(_flow[cell]);
                     // The bigger land's kinds of ground, with borders that wander by as much as its points are apart.
-                    var (parent, right, down) = Under(column, row, east, north);
+                    var (parent, right, down) = Under(column, row, columns, rows);
                     uint chance = (uint)cell * 2654435761u;
                     chance = (chance ^ chance >> 15) * 0x2c1b3c6du;
                     float a = right + ((chance >> 24) / 255f - .5f) * .5f + Wander(cell, 1), b = down + ((chance >> 16 & 255) / 255f - .5f) * .5f + Wander(cell, 2);
@@ -601,6 +809,12 @@ public sealed partial class PatchGenerator
                     ground[cell] = kind;
                 }
             });
+            // Where water leaves, it goes on to the next square.
+            for (int i = 0; i < _land; i++)
+            {
+                int cell = _order[i], column = cell & (_size - 1), row = cell / _size;
+                if (_down[cell] == PlanetLand.Nowhere && !_sunk.Contains(cell)) _down[cell] = _off.TryGetValue(cell, out byte way) ? way : (byte)(column == 0 ? 4 : column == _size - 1 ? 0 : row == 0 ? 6 : 2);
+            }
             return new LandPatch(_frame, _height, cover, flow, _down, ground, _sea, uncut);
         }
 

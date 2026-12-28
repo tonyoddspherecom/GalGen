@@ -18,10 +18,13 @@ public sealed partial class PatchGenerator
             /// From 0 where it's too steep to wander to 1 on flat ground.
             public float Gentle { get; init; }
 
-            /// How far a place is from it, how high the river is at the nearest part of it and how sharply it turns there, and how far away the place is, less than 0 if to the left.
-            public (float Away, float Height, float Turn, float Side) At(float column, float row)
+            /// How far a place is from it on the ground, how high the river is at the nearest part of it and how sharply it turns there, and how far away the place is, less than 0 if to the left.
+            public (float Away, float Height, float Turn, float Side) At(float column, float row, (float Across, float Lean, float Down) shape)
             {
-                float dc = ToColumn - Column, dr = ToRow - Row, length = MathF.Max(dc * dc + dr * dr, 1e-6f), x = column - Column, y = row - Row;
+                float dr = ToRow - Row, dc = (ToColumn - Column) * shape.Across + dr * shape.Lean, y = row - Row, x = (column - Column) * shape.Across + y * shape.Lean;
+                dr *= shape.Down;
+                y *= shape.Down;
+                float length = MathF.Max(dc * dc + dr * dr, 1e-6f);
                 float t = Math.Clamp((x * dc + y * dr) / length, 0f, 1f), side = (dc * y - dr * x) / MathF.Sqrt(length);
                 x -= dc * t;
                 y -= dr * t;
@@ -30,11 +33,22 @@ public sealed partial class PatchGenerator
             }
         }
 
+        private readonly (float Across, float Lean, float Down) _shape;
+
+        /// How far it is on the ground, in average steps between points.
+        private double Far(double columns, double rows)
+        {
+            double x = columns * _shape.Across + rows * _shape.Lean, y = rows * _shape.Down;
+            return Math.Sqrt(x * x + y * y);
+        }
+
         private readonly List<Reach> _reaches = [];
         /// River beds and the flat ground beside them, which nothing else wears.
         private readonly bool[] _held;
         /// The way on for water on a river's course, which it has to take; or Nowhere.
         private readonly byte[] _led;
+        /// The ways that rivers go off the square.
+        private readonly Dictionary<int, byte> _off = [];
 
         /// The bigger land's rivers that are big enough to follow: smaller ones find their own way.
         private float Least => Math.Max(.05f, (float)(_from.Metres * _from.Metres * 10 / SecondsInYear));
@@ -51,7 +65,7 @@ public sealed partial class PatchGenerator
 
         private float Spot(double column, double row, double length, int seed)
         {
-            var (x, y, z) = _frame.Flat(column, row);
+            var (x, y, z) = _frame.Place(column, row);
             double u = x / length, v = y / length, w = z / length, fu = Math.Floor(u), fv = Math.Floor(v), fw = Math.Floor(w);
             return SphereNoise.NoiseFrom(Vector256.Create((int)fu), Vector256.Create((int)fv), Vector256.Create((int)fw),
                 Vector256.Create((float)(u - fu)), Vector256.Create((float)(v - fv)), Vector256.Create((float)(w - fw)), seed)[0];
@@ -78,6 +92,7 @@ public sealed partial class PatchGenerator
 
             // Upstream first.
             var ends = new Dictionary<int, int>();
+            var seen = new HashSet<int>();
             foreach (int cell in under.Where(Runs).OrderByDescending(ToEnd).ThenBy(c => c))
             {
                 int next = Onward(cell);
@@ -100,7 +115,10 @@ public sealed partial class PatchGenerator
                 var (column, row) = Way(cell)[part];
                 var back = Along(cell, part, -1, Math.Max(half * 3f, 2f));
                 var on = Along(cell, part, 1, Math.Max(half * 3f, 2f));
-                double ax = column - back.Column, ay = row - back.Row, bx = on.Column - column, by = on.Row - row, a = Math.Sqrt(ax * ax + ay * ay), b = Math.Sqrt(bx * bx + by * by);
+                double ay = row - back.Row, ax = (column - back.Column) * _shape.Across + ay * _shape.Lean, by = on.Row - row, bx = (on.Column - column) * _shape.Across + by * _shape.Lean;
+                ay *= _shape.Down;
+                by *= _shape.Down;
+                double a = Math.Sqrt(ax * ax + ay * ay), b = Math.Sqrt(bx * bx + by * by);
                 return a * b < 1e-6 ? 0f : (float)(Math.Atan2(ax * by - ay * bx, ax * bx + ay * by) / ((a + b) / 2) * half);
             }
 
@@ -129,10 +147,13 @@ public sealed partial class PatchGenerator
             int ToEnd(int cell)
             {
                 var passed = new List<int>();
+                seen.Clear();
                 int steps = 0;
                 for (; Runs(cell); cell = Onward(cell))
                 {
                     if (ends.TryGetValue(cell, out steps)) break;
+                    // Two squares that each think the other is downhill: it ends there.
+                    if (!seen.Add(cell)) break;
                     passed.Add(cell);
                 }
                 for (int i = passed.Count - 1; i >= 0; i--) ends[passed[i]] = ++steps;
@@ -199,7 +220,7 @@ public sealed partial class PatchGenerator
                 return gentle[cell] = Math.Clamp((.02f - fall) / .014f, 0f, 1f);
             }
 
-            // To the right of the way a river runs, broadly, one unit long.
+            // To the right of the way a river runs, broadly: what to add to go a metre that way.
             (double Column, double Row) Right(int cell)
             {
                 int most = Math.Clamp((int)Math.Ceiling(Width(_from.Flow(cell)) * 8 / _from.Metres), 1, 8), up = cell, down = cell;
@@ -208,9 +229,13 @@ public sealed partial class PatchGenerator
                     if (Upstream(up) is var u && u >= 0) up = u;
                     if (Runs(down)) down = Onward(down);
                 }
-                var (a, b) = (Smooth(up), Smooth(down));
-                double x = b.Column - a.Column, y = b.Row - a.Row, l = Math.Max(Math.Sqrt(x * x + y * y), 1e-6);
-                return (-y / l, x / l);
+                // On the ground, as columns and rows lean differently on each face: down the river, crossed with straight up.
+                var (a, b, c) = (Smooth(up), Smooth(down), Smooth(cell));
+                var (p, q, o) = (_frame.Place(a.Column, a.Row), _frame.Place(b.Column, b.Row), _frame.Place(c.Column, c.Row));
+                double dx = q.X - p.X, dy = q.Y - p.Y, dz = q.Z - p.Z;
+                double x = dy * o.Z - dz * o.Y, y = dz * o.X - dx * o.Z, z = dx * o.Y - dy * o.X, l = Math.Max(Math.Sqrt(x * x + y * y + z * z), 1e-6);
+                var (column, row) = _frame.Turner(c.Column, c.Row);
+                return ((x * column.X + y * column.Y + z * column.Z) / l, (x * row.X + y * row.Y + z * row.Z) / l);
             }
 
             // Where a river's bends move it from its even course: only sideways, or it would double back on itself.
@@ -218,7 +243,7 @@ public sealed partial class PatchGenerator
             {
                 float width = Width(Math.Max(_from.Flow(cell), least)), much = Ours(width * 11f) * Gentle(cell);
                 if (much <= 0f || !Runs(cell)) return (0, 0);
-                float far = SpotOf(column, row, width * 4.5f, _world.Seed + 1301) * width * 7.5f * much / _metres;
+                float far = SpotOf(column, row, width * 4.5f, _world.Seed + 1301) * width * 7.5f * much;
                 var right = Right(cell);
                 return (right.Column * far, right.Row * far);
             }
@@ -229,7 +254,7 @@ public sealed partial class PatchGenerator
                 if (ways.TryGetValue(cell, out var known)) return known;
                 int next = Onward(cell);
                 var (from, to) = (Smooth(cell), Smooth(next));
-                double length = Math.Sqrt((to.Column - from.Column) * (to.Column - from.Column) + (to.Row - from.Row) * (to.Row - from.Row));
+                double length = Far(to.Column - from.Column, to.Row - from.Row);
                 int parts = Math.Clamp((int)Math.Ceiling(length / Math.Max(1.5, Width(_from.Flow(cell)) * .6 / _metres)), 1, 64);
                 var way = new (double, double)[parts];
                 for (int i = 0; i < parts; i++)
@@ -257,7 +282,7 @@ public sealed partial class PatchGenerator
                 for (int guard = 0; guard < 400 && far > 0; guard++)
                 {
                     var to = Walk(cell, part, way);
-                    float one = (float)Math.Sqrt((to.Column - at.Column) * (to.Column - at.Column) + (to.Row - at.Row) * (to.Row - at.Row));
+                    float one = (float)Far(to.Column - at.Column, to.Row - at.Row);
                     if (one > far) return (at.Column + (to.Column - at.Column) * (far / one), at.Row + (to.Row - at.Row) * (far / one));
                     far -= one;
                     at = to;
@@ -280,8 +305,8 @@ public sealed partial class PatchGenerator
             for (int row = 0; row < _size + skip; row += skip)
             {
                 int at = Math.Min(row, _size - 1);
-                var (east, north) = Bends(at);
-                for (int column = 0; column < _size + skip; column += skip) under.Add(Under(Math.Min(column, _size - 1), at, east, north).Cell);
+                var (columns, rows) = Bends(new Line(_frame, at));
+                for (int column = 0; column < _size + skip; column += skip) under.Add(Under(Math.Min(column, _size - 1), at, columns, rows).Cell);
             }
             List<int> ring = [.. under];
             for (int i = 0; i < 10; i++)
@@ -318,12 +343,12 @@ public sealed partial class PatchGenerator
                     if (which[at] == 0) continue;
                     Reach reach = _reaches[which[at] - 1];
                     var (bed, flat, plain) = Sizes(reach);
-                    float past = near[at], height = reach.At(column, row).Height;
+                    float past = near[at], height = reach.At(column, row, _shape).Height;
                     if (past > 0f)
                     {
                         height += Math.Min(past * _metres / Math.Max(Width(reach.Flow), _metres), 1f) * (.3f + .35f * Depth(reach.Flow)) * plain;
                         past = Math.Max(past + bed - flat, 0f);
-                        height += plain > .05f ? past * _metres * .5f : past * past / wide * _metres;
+                        height += ((plain > .05f ? past * .5f : 0f) + past * past / wide) * _metres;
                     }
                     if (_rise[at] > height) _rise[at] = height;
                     else if (near[at] > 0f) continue;
@@ -335,11 +360,13 @@ public sealed partial class PatchGenerator
         /// Everywhere within so many points of a reach, and how far away it is.
         private void Near(Reach reach, float far, Action<int, float> each)
         {
-            int left = (int)Math.Max(Math.Min(reach.Column, reach.ToColumn) - far, 0), right = (int)Math.Min(Math.Max(reach.Column, reach.ToColumn) + far + 1, _size - 1);
-            int top = (int)Math.Max(Math.Min(reach.Row, reach.ToRow) - far, 0), bottom = (int)Math.Min(Math.Max(reach.Row, reach.ToRow) + far + 1, _size - 1);
+            // Leaning makes the way there longer in columns and rows.
+            float across = far * MathF.Sqrt(_shape.Lean * _shape.Lean + _shape.Down * _shape.Down) / (_shape.Across * _shape.Down), down = far / _shape.Down;
+            int left = (int)Math.Max(Math.Min(reach.Column, reach.ToColumn) - across, 0), right = (int)Math.Min(Math.Max(reach.Column, reach.ToColumn) + across + 1, _size - 1);
+            int top = (int)Math.Max(Math.Min(reach.Row, reach.ToRow) - down, 0), bottom = (int)Math.Min(Math.Max(reach.Row, reach.ToRow) + down + 1, _size - 1);
             for (int r = top; r <= bottom; r++)
                 for (int c = left; c <= right; c++)
-                    if (reach.At(c, r).Away is var away && away <= far) each(r * _size + c, away);
+                    if (reach.At(c, r, _shape).Away is var away && away <= far) each(r * _size + c, away);
         }
 
         /// Marks the way that water takes along the rivers, point by point, and where they cross the square's edges.
@@ -348,7 +375,7 @@ public sealed partial class PatchGenerator
         {
             Array.Fill(_led, PlanetLand.Nowhere);
             var crossings = new Dictionary<int, (bool In, float Flow)>();
-            var rivers = new Dictionary<int, float>();
+            var corners = new Dictionary<int, float>();
             foreach (Reach reach in _reaches)
             {
                 int c = (int)MathF.Round(reach.Column), r = (int)MathF.Round(reach.Row), toC = (int)MathF.Round(reach.ToColumn), toR = (int)MathF.Round(reach.ToRow);
@@ -360,15 +387,25 @@ public sealed partial class PatchGenerator
                     if (dr > dc && dc * 2 < dr) sc = 0;
                     bool from = (uint)c < (uint)_size && (uint)r < (uint)_size, to = (uint)(c + sc) < (uint)_size && (uint)(r + sr) < (uint)_size;
                     int cell = r * _size + c, next = (r + sr) * _size + c + sc;
+                    byte way = 0;
+                    while (CubeGrid.Across[way] != sc || CubeGrid.Down[way] != sr) way++;
                     if (from && to)
                     {
-                        for (int way = 0; way < CubeGrid.Ways; way++) if (CubeGrid.Across[way] == sc && CubeGrid.Down[way] == sr) _led[cell] = (byte)way;
-                        if (crossings.TryGetValue(cell, out var was) && !was.In) crossings.Remove(cell);
+                        _led[cell] = way;
+                        if (crossings.TryGetValue(cell, out var was) && !was.In)
+                        {
+                            crossings.Remove(cell);
+                            corners.Remove(cell);
+                            _off.Remove(cell);
+                        }
                     }
                     else if (from)
                     {
                         _led[cell] = PlanetLand.Nowhere;
+                        // It only crosses a corner.
+                        if (crossings.TryGetValue(cell, out var was) && was.In) corners[cell] = reach.Flow;
                         crossings[cell] = (false, reach.Flow);
+                        _off[cell] = way;
                     }
                     else if (to)
                     {
@@ -378,10 +415,22 @@ public sealed partial class PatchGenerator
                     r += sr;
                 }
             }
+            // A river that leaves one bigger square for another and comes back could still meet itself.
+            var passed = new Dictionary<int, int>();
+            int turn = 0;
+            for (int start = 0; start < _led.Length; start++)
+            {
+                if (_led[start] == PlanetLand.Nowhere || passed.ContainsKey(start)) continue;
+                turn++;
+                int cell = start;
+                while (_led[cell] != PlanetLand.Nowhere && passed.TryAdd(cell, turn)) cell += _offsets[_led[cell]];
+                if (_led[cell] != PlanetLand.Nowhere && passed[cell] == turn) _led[cell] = PlanetLand.Nowhere;
+            }
             foreach (var (cell, (inward, flow)) in crossings.OrderBy(x => x.Key))
             {
                 if (_sea[cell]) continue;
                 if (inward) _in.Add((cell, flow));
+                else if (corners.TryGetValue(cell, out float through)) _in.Add((cell, through));
                 Gate(gates, cell, inward, (int)Math.Max(Width(flow) / _metres, 3f));
             }
         }
@@ -466,7 +515,7 @@ public sealed partial class PatchGenerator
                     int at = row * _size + column;
                     if (which[at] == 0 || _sea[at]) continue;
                     Reach reach = _reaches[which[at] - 1];
-                    var (_, level, turn, side) = reach.At(column, row);
+                    var (_, level, turn, side) = reach.At(column, row, _shape);
                     float width = Width(reach.Flow), half = width / 2f / _metres, depth = Depth(reach.Flow), away = near[at];
                     float top = level - .15f * depth;
                     if (Lake(at) && _level[at] > top + .5f) continue;
@@ -503,7 +552,6 @@ public sealed partial class PatchGenerator
         /// Puts boulders under cliffs, in steep streams, and here and there on hard ground.
         private void Boulders(float[] water, bool[] lakes)
         {
-            const double apart = 6;         // metres
             if (_metres > 2.5f) return;
             // How lately something could have fallen here from a cliff.
             var fall = new byte[_height.Length];
@@ -516,14 +564,14 @@ public sealed partial class PatchGenerator
                 int here = (_height[cell] - _height[next]) / ((_down[cell] & 1) == 0 ? _metres : _metres * 1.4142f) > 1.1f ? 255 : fall[cell];
                 if (here - less > fall[next]) fall[next] = (byte)(here - less);
             }
-            // At most one in each square of a grid that's fixed to the planet.
-            double west = _frame.Right(0), north = _frame.Up(0), span = (_size - 1) * _metres;
-            for (long j = (long)Math.Floor((north - span) / apart); j <= (long)Math.Floor(north / apart); j++)
-                for (long i = (long)Math.Floor(west / apart); i <= (long)Math.Floor((west + span) / apart); i++)
+            // At most one in every 6 m or so, on a grid that's fixed to the planet.
+            long apart = Math.Max((long)Math.Round(6 / _metres), 1), left = (long)_frame.Left, top = (long)_frame.Top;
+            for (long j = top / apart; j <= (top + _size - 1) / apart; j++)
+                for (long i = left / apart; i <= (left + _size - 1) / apart; i++)
                 {
-                    ulong rng = Mix((ulong)i * 0x9E3779B97F4A7C15 ^ (ulong)j * 0xC2B2AE3D27D4EB4F ^ (ulong)(uint)_world.Seed);
+                    ulong rng = Mix((ulong)i * 0x9E3779B97F4A7C15 ^ (ulong)j * 0xC2B2AE3D27D4EB4F ^ (ulong)(uint)_world.Seed ^ (ulong)_frame.Square.Face << 40);
                     float One() => ((rng = Mix(rng)) >> 40) / 16777216f;
-                    float column = (float)(((i + One()) * apart - west) / _metres), row = (float)((north - (j + One()) * apart) / _metres), chance = One(), big = One(), turn = One() * MathF.PI, lean = .7f + .3f * One();
+                    float column = (i * apart - left) + One() * apart, row = (j * apart - top) + One() * apart, chance = One(), big = One(), turn = One() * MathF.PI, lean = .7f + .3f * One();
                     int c = (int)MathF.Round(column), r = (int)MathF.Round(row), at = r * _size + c, edge = (int)(5 / _metres) + 1;
                     if (c < edge || r < edge || c >= _size - edge || r >= _size - edge || _sea[at] || lakes[at] || _held[at] && water[at] == 0f) continue;
                     float fallen = fall[at] / 255f, likely = .002f + .5f * fallen * fallen + (_hard[at] > 160 ? .008f : 0f);
