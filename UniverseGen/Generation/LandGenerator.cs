@@ -68,17 +68,18 @@ public sealed class LandGenerator
         return land;
     }
 
+    /// How hard rivers wear at the land against its rise: how far upstream, in km, a river of 1 m³/s feels a drop.
+    internal const float Bite = 5f;
+    /// Metres of rain a year, less what goes straight back into the air, for how wet a place is from 0 to 1.
+    internal static float RunoffOf(float rain) => rain * rain * 3.6f;
+
     /// The planet at one size.
     private sealed class Work
     {
         private const int None = -1;
-        /// Metres of rain a year where it's wettest, less what goes straight back into the air.
-        private const float Runoff = 3.6f;
         /// Metres a year that dry off open water, in the warmth of the Earth's tropics.
         private const float Drying = 1.7f;
         private const float SecondsInYear = 3.156e7f;
-        /// How hard rivers wear at the land against its rise: how far upstream, in km, a river of 1 m³/s feels a drop.
-        private const float Bite = 5f;
         /// The steepest slopes hold at this: metres up for each metre along.
         private const float Steepest = .35f;
 
@@ -244,7 +245,7 @@ public sealed class LandGenerator
             {
                 int cell = _order[i];
                 float area = _grid.Area(cell) * cellSize, rain = _rain[cell] / 255f;
-                float flow = _flow[cell] + rain * rain * Runoff * area;
+                float flow = _flow[cell] + RunoffOf(rain) * area;
                 if (Lake(cell)) flow = Math.Max(flow - Dries(cell) * area, 0f);
                 _flow[cell] = flow;
                 int next = _grid.Next(cell, _down[cell]);
@@ -481,7 +482,7 @@ public sealed class LandGenerator
                 foreach (int cell in lake)
                 {
                     float rain = _rain[cell] / 255f;
-                    into += rain * rain * Runoff * _grid.Area(cell) * cellSize;
+                    into += RunoffOf(rain) * _grid.Area(cell) * cellSize;
                     for (int way = 0; way < CubeGrid.Ways; way++)
                         if (_grid.Next(cell, way) is var n && n != None && !_sea[n] && !Lake(n) && _grid.Next(n, _down[n]) == cell) into += _flow[n];
                 }
@@ -566,50 +567,6 @@ public sealed class LandGenerator
                 }
             }
             return ice;
-        }
-    }
-
-    /// Cells by height, lowest first; at the same height, by number, so that the answer is always the same.
-    private sealed class Heap(int capacity)
-    {
-        private ulong[] _items = new ulong[capacity];
-        public int Count { get; private set; }
-        public void Clear() => Count = 0;
-
-        public void Push(float height, int cell)
-        {
-            if (Count == _items.Length) Array.Resize(ref _items, Count * 2);
-            // A float's bits sort as it does, once the negative ones are turned over.
-            int bits = BitConverter.SingleToInt32Bits(height);
-            uint key = bits < 0 ? ~(uint)bits : (uint)bits | 0x80000000u;
-            ulong item = (ulong)key << 32 | (uint)cell;
-            int at = Count++;
-            while (at > 0)
-            {
-                int parent = (at - 1) >> 2;
-                if (_items[parent] <= item) break;
-                _items[at] = _items[parent];
-                at = parent;
-            }
-            _items[at] = item;
-        }
-
-        public int Pop()
-        {
-            ulong top = _items[0], item = _items[--Count];
-            int at = 0;
-            while (true)
-            {
-                int child = at * 4 + 1;
-                if (child >= Count) break;
-                int least = child, end = Math.Min(child + 4, Count);
-                for (int c = child + 1; c < end; c++) if (_items[c] < _items[least]) least = c;
-                if (_items[least] >= item) break;
-                _items[at] = _items[least];
-                at = least;
-            }
-            _items[at] = item;
-            return (int)(uint)top;
         }
     }
 }

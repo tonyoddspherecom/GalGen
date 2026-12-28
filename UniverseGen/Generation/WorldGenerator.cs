@@ -94,7 +94,7 @@ public sealed class WorldGenerator
         public World(StarSystemBody planet)
         {
             _planet = planet;
-            ulong rng = Seed(planet);
+            ulong rng = WorldGenerator.Seed(planet);
             float Roll() => (Next(ref rng) >> 40) / (float)(1 << 24);
             float Between(float low, float high) => low + (high - low) * Roll();
             _seed = (int)Next(ref rng);
@@ -459,6 +459,14 @@ public sealed class WorldGenerator
         internal RockType Rock => _rock;
         internal float RadiusKm => _radiusKm;
         internal float Gravity => _planet.GravitySurface;
+        internal int Seed => _seed;
+
+        /// How wet it is in a direction from the planet's centre, from 0 to 1.
+        internal float RainAt(float x, float y, float z)
+        {
+            var (face, a, b) = PlanetSurface.Locate(x, y, z);
+            return RainAt(face, a, b);
+        }
 
         /// The directions of the cells of one row, eight to a vector.
         private static void Place(CubeGrid grid, int face, int row, Span<float> x, Span<float> y, Span<float> z)

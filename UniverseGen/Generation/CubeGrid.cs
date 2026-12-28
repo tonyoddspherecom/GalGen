@@ -10,7 +10,7 @@ namespace UniverseGen.Generation;
 public sealed class CubeGrid
 {
     /// The ways out of a cell: along the row and across the rows. The odd ones are diagonal.
-    private static readonly int[] Across = [1, 1, 0, -1, -1, -1, 0, 1], Down = [0, 1, 1, 1, 0, -1, -1, -1];
+    internal static readonly int[] Across = [1, 1, 0, -1, -1, -1, 0, 1], Down = [0, 1, 1, 1, 0, -1, -1, -1];
     public const int Ways = 8;
 
     /// Cells along each side of a face: a power of two.
@@ -70,12 +70,27 @@ public sealed class CubeGrid
         return Index(face, Along(a), Along(b));
     }
 
-    private int Along(float v)
+    private int Along(double v) => Math.Clamp((int)Exactly(v), 0, Size - 1);
+
+    /// How many cells along a face a place on it is, with a fraction.
+    private double Exactly(double v)
     {
         // Undoes Bend, by closing in on it.
         double u = v;
         for (int i = 0; i < 6; i++) u -= (Bend(u) - v) / (.7854 + .6438 * u * u);
-        return Math.Clamp((int)((u + 1) / 2 * Size), 0, Size - 1);
+        return (u + 1) / 2 * Size;
+    }
+
+    /// The cell a direction goes through, and how far from its middle, in cells: along the row and down, from -½ to ½.
+    internal (int Cell, float Right, float Down) Find(double x, double y, double z)
+    {
+        double ax = Math.Abs(x), ay = Math.Abs(y), az = Math.Abs(z);
+        var (face, a, b) = ax >= ay && ax >= az ? x > 0 ? (0, -z / ax, -y / ax) : (1, z / ax, -y / ax)
+            : ay >= az ? y > 0 ? (2, x / ay, z / ay) : (3, x / ay, -z / ay)
+            : z > 0 ? (4, x / az, -y / az) : (5, -x / az, -y / az);
+        double column = Exactly(a), row = Exactly(b);
+        int c = Math.Clamp((int)column, 0, Size - 1), r = Math.Clamp((int)row, 0, Size - 1);
+        return (Index(face, c, r), (float)Math.Clamp(column - c - .5, -.5, .5), (float)Math.Clamp(row - r - .5, -.5, .5));
     }
 
     /// The direction from the planet's centre to the middle of a cell, one unit long.

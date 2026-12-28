@@ -42,10 +42,14 @@ internal static class SphereNoise
 
     /// Smooth noise from about -1 to 1, mostly within ±0.5, with features about one unit across.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    public static V Noise(V x, V y, V z, int seed)
+    public static V Noise(V x, V y, V z, int seed) => NoiseFrom(I.Zero, I.Zero, I.Zero, x, y, z, seed);
+
+    /// The same, counting from a place given in whole units: for places so far from the middle that a float has no room for the fraction.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static V NoiseFrom(I ox, I oy, I oz, V x, V y, V z, int seed)
     {
         V fx = Vector256.Floor(x), fy = Vector256.Floor(y), fz = Vector256.Floor(z), one = V.One;
-        I ix = Vector256.ConvertToInt32(fx) * PX, iy = Vector256.ConvertToInt32(fy) * PY ^ Vector256.Create(seed), iz = Vector256.ConvertToInt32(fz) * PZ;
+        I ix = (Vector256.ConvertToInt32(fx) + ox) * PX, iy = (Vector256.ConvertToInt32(fy) + oy) * PY ^ Vector256.Create(seed), iz = (Vector256.ConvertToInt32(fz) + oz) * PZ;
         I jx = ix + Vector256.Create(PX), jy = (iy ^ Vector256.Create(seed)) + Vector256.Create(PY) ^ Vector256.Create(seed), jz = iz + Vector256.Create(PZ);
         I ii = ix ^ iy, ji = jx ^ iy, ij = ix ^ jy, jj = jx ^ jy;
         x -= fx; y -= fy; z -= fz;

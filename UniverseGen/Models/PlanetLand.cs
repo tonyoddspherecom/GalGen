@@ -8,7 +8,7 @@ namespace UniverseGen.Models;
 ///
 /// Everything is by cell of <see cref="Grid"/>.
 /// </summary>
-public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float radiusKm, short[] heights, ushort[] cover, byte[] flow, byte[] downstream, GroundType[] ground)
+public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float radiusKm, short[] heights, ushort[] cover, byte[] flow, byte[] downstream, GroundType[] ground) : ILand
 {
     /// Sea, where water stops.
     public const byte Nowhere = 255;
@@ -28,6 +28,17 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     public byte[] Downstream { get; } = downstream;
     /// What's on top.
     public GroundType[] Ground { get; } = ground;
+
+    double ILand.Metres => RadiusKm * 1000.0 * Math.Sqrt(4 * Math.PI / Grid.Count);
+    (int Cell, float Right, float Down) ILand.Find(double x, double y, double z) => Grid.Find(x, y, z);
+    int ILand.Next(int cell, int way) => Grid.Next(cell, way);
+    (double X, double Y, double Z) ILand.Where(int cell) => Grid.Direction(cell);
+    float ILand.Height(int cell) => Heights[cell];
+    float ILand.Ice(int cell) => Ground[cell] == GroundType.Ice && Downstream[cell] != Nowhere ? Cover[cell] : 0f;
+    bool ILand.Sea(int cell) => Downstream[cell] == Nowhere;
+    float ILand.Flow(int cell) => ByteToFlow(Flow[cell]);
+    int ILand.Downstream(int cell) => Downstream[cell];
+    GroundType ILand.Ground(int cell) => Ground[cell];
 
     /// <summary>Cubic metres a second, in steps of about a tenth, from .01 to a hundred times the Amazon.</summary>
     public static byte FlowToByte(float flow) => flow < .01f ? (byte)0 : (byte)Math.Min(1 + (int)(MathF.Log2(flow * 100f) * 7f), 255);
