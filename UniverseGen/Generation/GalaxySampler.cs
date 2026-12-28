@@ -28,7 +28,7 @@ public sealed class GalaxySampler
     /// The stellar environment at a point: arm, inter-arm, bulge, halo, nursery or void.
     public RegionType RegionAt(Vector3 position) => _math.ClassifyRegion(position.X, position.Y, position.Z);
 
-    /// The disk's scale height, in normalised units.
+    /// The disk's scale height, in normalised units; for an elliptical or irregular galaxy, how far up its ball or cloud of stars thins as much.
     public float DiskHeight => _math.DiskHeight;
 
     /// How far above or below the plane (normalised units) any star can be. Conservative: beyond it,

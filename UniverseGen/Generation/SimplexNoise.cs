@@ -2,7 +2,6 @@ namespace UniverseGen.Generation;
 
 /// <summary>
 /// 2-D simplex noise with a seeded permutation table.
-/// Ported line for line from the original C++ (Noise.cpp) so every galaxy comes out exactly as it did.
 /// Immutable once built, so one instance can be shared by any number of threads.
 /// </summary>
 internal sealed class SimplexNoise

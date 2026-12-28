@@ -49,6 +49,22 @@ public sealed class StarSystem
 
     // ── convenience properties ────────────────────────────────────────────────
 
+    /// Host star's mass in solar masses, typical of its spectral class.
+    public float MassSolar => TypicalMassSolar(StarClass);
+
+    internal static float TypicalMassSolar(SpectralClass cls) => cls switch
+    {
+        SpectralClass.O          => 20f,
+        SpectralClass.B          =>  5f,
+        SpectralClass.A          =>  2f,
+        SpectralClass.F          => 1.3f,
+        SpectralClass.G          =>  1f,
+        SpectralClass.K          => 0.7f,
+        SpectralClass.M          => 0.3f,
+        SpectralClass.WhiteDwarf => 0.7f,
+        _                        => 1.0f,
+    };
+
     public int PlanetCount  => Bodies.Count(b => b.Type != BodyType.AsteroidBelt);
     public int HzBodyCount  => Bodies.Count(b => b.InHabitableZone && b.Type != BodyType.AsteroidBelt);
     public int HabitableCount => Bodies.Count(b => b.IsHabitable);

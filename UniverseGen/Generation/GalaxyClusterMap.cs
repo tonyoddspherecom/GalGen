@@ -111,6 +111,7 @@ public sealed class GalaxyClusterMap
         if (count <= 0) return result;
 
         ulong salt = 0xABCD1234ABCD1234UL;
+        float spread = GalaxyMath.CloudSpread(parms);
         int   idx  = 0;
 
         for (int attempt = 0; attempt < 20000 && result.Count < count; attempt++)
@@ -120,7 +121,7 @@ public sealed class GalaxyClusterMap
             float angle = HF(h, 1) * MathF.Tau;
             float x     = r * MathF.Cos(angle);
             float z     = r * MathF.Sin(angle);
-            float y     = (HF(h, 2) - 0.5f) * 0.002f;   // very thin disk
+            float y     = Height(h, spread);
 
             if (galaxy.SampleDensity(x, z) < 0.55f) continue;
             if (TooClose(result, new Vector3(x, y, z), NebRadiusNorm * 2.5f)) continue;
@@ -142,6 +143,7 @@ public sealed class GalaxyClusterMap
         if (count <= 0) return result;
 
         ulong salt = 0x5678ABCD5678ABCDUL;
+        float spread = GalaxyMath.CloudSpread(parms);
         int   idx  = 0;
 
         for (int attempt = 0; attempt < 20000 && result.Count < count; attempt++)
@@ -151,7 +153,7 @@ public sealed class GalaxyClusterMap
             float angle = HF(h, 1) * MathF.Tau;
             float x     = r * MathF.Cos(angle);
             float z     = r * MathF.Sin(angle);
-            float y     = (HF(h, 2) - 0.5f) * 0.002f;
+            float y     = Height(h, spread);
 
             if (galaxy.SampleDensity(x, z) < 0.32f) continue;
             if (TooClose(result, new Vector3(x, y, z), OpenRadiusNorm * 2.5f)) continue;
@@ -205,6 +207,10 @@ public sealed class GalaxyClusterMap
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    /// Where young stars form: a very thin layer of a disk, or all through an irregular galaxy's cloud, mostly in its middle.
+    private static float Height(ulong h, float cloudSpread) =>
+        cloudSpread > 0f ? (HF(h, 2) + HF(h, 3) - 1f) * cloudSpread : (HF(h, 2) - 0.5f) * 0.002f;
 
     private static bool TooClose(List<GalaxyCluster> existing, Vector3 pos, float minDist)
     {

@@ -73,8 +73,13 @@ public sealed class StarChunkCache
 
     public int Capacity { get; }
 
-    public StarChunkCache(GalaxyParams parms, StarGenerator? generator = null, int capacity = 4096)
+    private readonly Action<long>? _bytesChanged;
+
+    /// <param name="bytesChanged">Told roughly how many bytes each change to the cache added or freed, for
+    /// sharing a memory limit between caches. Called outside the cache's lock, so it may trim the cache.</param>
+    public StarChunkCache(GalaxyParams parms, StarGenerator? generator = null, int capacity = 4096, Action<long>? bytesChanged = null)
     {
+        _bytesChanged = bytesChanged;
         _parms   = parms;
         _gen     = generator ?? new StarGenerator();
         Capacity = capacity;
@@ -105,41 +110,25 @@ public sealed class StarChunkCache
         Interlocked.Increment(ref _generations);
 
         var node = new Node(coord, chunk);
-        if (_map.TryAdd(coord, node))
+        long bytes = 0;
+        // Into the map and the list together: a node in one but not the other would corrupt the list
+        // when another thread touched it.
+        lock (_lock)
         {
-            lock (_lock)
-            {
-                Prepend(node);
-                _count++;
-                if (_count > Capacity) Evict();
-            }
+            if (!_map.TryAdd(coord, node)) return _map[coord].Chunk;   // another thread made it first
+            Prepend(node);
+            node.Listed = true;
+            _count++;
+            bytes += Bytes(chunk);
+            if (_count > Capacity) bytes -= Evict();
         }
-
-        return _map.TryGetValue(coord, out var final) ? final.Chunk : chunk;
-    }
-
-    /// <summary>
-    /// Returns the cached chunk without generating.
-    /// Promotes the node to MRU position on a hit, just like <see cref="GetOrGenerate"/>.
-    /// Returns <see langword="false"/> when the chunk is not cached.
-    /// </summary>
-    public bool TryGet(ChunkCoord coord, out StarChunk? chunk)
-    {
-        if (_map.TryGetValue(coord, out var node))
-        {
-            Touch(node);
-            Interlocked.Increment(ref _hits);
-            chunk = node.Chunk;
-            return true;
-        }
-        chunk = null;
-        return false;
+        _bytesChanged?.Invoke(bytes);
+        return chunk;
     }
 
     /// <summary>
     /// Returns <see langword="true"/> when the chunk is cached, without altering
-    /// LRU order or incrementing any counter.  Useful in prefetch logic to avoid
-    /// re-queuing chunks that are already present.
+    /// LRU order or incrementing any counter.
     /// </summary>
     public bool Peek(ChunkCoord coord) => _map.ContainsKey(coord);
 
@@ -151,11 +140,13 @@ public sealed class StarChunkCache
     public void TrimTo(int targetCount)
     {
         if (targetCount < 0) throw new ArgumentOutOfRangeException(nameof(targetCount));
+        long freed = 0;
         lock (_lock)
         {
             while (_count > targetCount)
-                Evict();
+                freed += Evict();
         }
+        if (freed > 0) _bytesChanged?.Invoke(-freed);
     }
 
     /// <summary>
@@ -164,12 +155,10 @@ public sealed class StarChunkCache
     /// </summary>
     public void Clear()
     {
-        lock (_lock)
-        {
-            _map.Clear();
-            _head = _tail = null;
-            _count = 0;
-        }
+        // Emptying it on purpose isn't eviction, so it doesn't count as any.
+        long evictions = Interlocked.Read(ref _evictions);
+        TrimTo(0);
+        Interlocked.Exchange(ref _evictions, evictions);
     }
 
     /// <summary>
@@ -228,9 +217,6 @@ public sealed class StarChunkCache
             TotalStarsCached: totalStars);
     }
 
-    /// <summary>Converts a world-space position to the chunk that contains it.</summary>
-    public ChunkCoord WorldToChunk(System.Numerics.Vector3 pos) => _gen.WorldToChunk(pos);
-
     /// <summary>Number of chunks currently held.</summary>
     public int Count { get { lock (_lock) return _count; } }
 
@@ -240,7 +226,8 @@ public sealed class StarChunkCache
     {
         lock (_lock)
         {
-            if (n == _head) return;
+            // Evicted since it was looked up: it isn't in the list any more, so there's nothing to move.
+            if (!n.Listed || n == _head) return;
             Unlink(n);
             Prepend(n);
         }
@@ -260,21 +247,27 @@ public sealed class StarChunkCache
         if (n.Next != null) n.Next.Prev = n.Prev; else _tail = n.Prev;
     }
 
-    private void Evict()
+    /// Drops the least recently used chunk, and returns the bytes that freed. Must be called under _lock.
+    private long Evict()
     {
-        // Must be called under _lock.
         var victim = _tail;
-        if (victim == null) return;
+        if (victim == null) return 0;
         Unlink(victim);
+        victim.Listed = false;
         _map.TryRemove(victim.Key, out _);
         _count--;
         Interlocked.Increment(ref _evictions);
+        return Bytes(victim.Chunk);
     }
+
+    /// Roughly what a cached chunk takes: 16 bytes a star, and the objects and table entries round them (measured).
+    private static long Bytes(StarChunk chunk) => 240 + 16L * chunk.Stars.Length;
 
     private sealed class Node(ChunkCoord key, StarChunk chunk)
     {
         public readonly ChunkCoord Key   = key;
         public readonly StarChunk  Chunk = chunk;
         public Node? Prev, Next;
+        public bool Listed;   // in the list (and so in the map); read and written under the lock
     }
 }

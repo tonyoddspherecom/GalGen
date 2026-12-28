@@ -22,42 +22,33 @@ internal readonly record struct GalaxyMathParams(
     int   GalaxyType,
     float DiskThickness,
     float StarDensity,
-    GalaxyModel Model,
     float BulgeThickness,
     float HaloStrength)
 {
     internal static GalaxyMathParams From(GalaxyParams p) => new(
         p.Arms, p.ArmTightness, p.ArmWidth, p.BulgeFactor, p.BulgeStrength, p.Dissipation,
         p.CoreDensity, p.ArmDensity, (int)p.Age, p.Seed, p.BarStrength, p.BarLength, (int)p.Type,
-        p.DiskThickness, p.StarDensity, p.Model, p.BulgeThickness, p.HaloStrength);
+        p.DiskThickness, p.StarDensity, p.BulgeThickness, p.HaloStrength);
 }
 
 /// <summary>
 /// The galaxy's shape and stars: density maps (face-on, zoomed, edge-on), the stellar environment of
 /// any point, and the stars in any chunk of space.
 ///
-/// Ported line for line from the original C++ (GalaxyMath.cpp, UniverseGen.Math) so that every
-/// galaxy, every map and every star comes out exactly as it did: the tests check it against
-/// fingerprints taken from the C++. Managed code runs anywhere .NET does (Windows, Linux, macOS,
-/// a Steam Deck), with no native library to build or ship.
+/// An instance holds the galaxy's noise tables, built once rather than for every sample. It's immutable,
+/// so it can be shared by any number of threads.
 ///
-/// An instance holds the galaxy's noise tables, built once rather than for every sample (the C++
-/// built two or three per chunk). It's immutable, so it can be shared by any number of threads.
-///
-/// Two models of the third dimension (see <see cref="GalaxyModel"/>). Classic is the original, kept
-/// exactly. Realistic keeps every face-on shape and map but gives the galaxy a real structure in depth
-/// and real numbers of stars: a thin disk (scale height about 300 ly in a Milky Way) and a thick one,
-/// a compact flattened bulge, and a faint spherical halo, calibrated so a Milky Way has a few hundred
-/// billion stars and the Sun's neighbourhood about the density it really has.
+/// In depth the galaxy has a thin disk (scale height about 300 ly in a Milky Way) and a thick one, a compact
+/// flattened bulge, and a faint spherical halo, calibrated so a Milky Way has a few hundred billion stars and
+/// the Sun's neighbourhood about the density it really has. An elliptical galaxy has no disk: its stars fill
+/// a ball. Nor does an irregular one, or a bulge: its stars fill a thick, patchy cloud.
 /// </summary>
 internal sealed class GalaxyMath
 {
-    // ── the Realistic model's constants ──────────────────────────────────────
+    // ── constants ─────────────────────────────────────────────────────────────
     // Calibrated against the Milky Way (the tests hold them to it): about 2 × 10¹¹ stars, a few
     // thousandths of a star per cubic light year round the Sun, and a bulge of a sixth or so of the stars.
 
-    /// Stars at density 1 as a share of Classic's 200 a chunk: the local density, not Classic's fifty times too many.
-    private const float RealDensityScale = 0.2f;
     /// <summary>
     /// A real disk thins out exponentially from the centre; the face-on shapes barely do. So the disk's
     /// stars are weighted by e^(−r/RadialScale), normalised to keep the disk's total: denser inside,
@@ -70,17 +61,27 @@ internal sealed class GalaxyMath
     private const float BulgeRadiusShare = 0.35f, BulgePeak = 2.2f;
     /// The stellar halo: its peak density and its scale length, normalised.
     private const float HaloPeak = 0.0003f, HaloScale = 0.3f;
+    /// <summary>
+    /// An elliptical galaxy is a ball, not a disk: its face-on brightness is also its density in depth (a
+    /// Gaussian seen from any side is the same Gaussian), at this peak, which gives it about as many stars as
+    /// a spiral of its size.
+    /// </summary>
+    private const float BallPeak = 0.065f;
+    /// An irregular galaxy's cloud: its density where its face-on map is brightest, and how far above the plane it
+    /// has thinned to 1/e, before DiskThickness.
+    private const float CloudPeak = 0.2f, CloudHeight = 0.18f;
     /// Below this density there are no stars at all (well under one star a chunk).
-    private const float RealEmptyBelow = 1e-5f;
+    public const float Empty = 1e-5f;
     /// Bumped whenever a change to the maths would give a different galaxy from the same params, so
     /// anything that caches generated data (a server, a client's disk cache) knows to throw it away.
-    public const int AlgorithmVersion = 1;
+    public const int AlgorithmVersion = 2;
 
     private const float Pi = MathF.PI;
 
     public GalaxyMathParams P { get; }
 
-    /// Scale height of the disk (normalised units), after <see cref="GalaxyParams.DiskThickness"/>.
+    /// Scale height of the disk (normalised units), after <see cref="GalaxyParams.DiskThickness"/>; of a ball or
+    /// a cloud, how far above the centre its density falls as much as a disk's does in one scale height.
     public float DiskHeight { get; }
 
     private readonly SimplexNoise _noise;          // the galaxy's own: arms, warp, dissipation
@@ -89,6 +90,9 @@ internal sealed class GalaxyMath
     private readonly SimplexNoise _spiralSide;     // edge-on views
     private readonly SimplexNoise _irregularSide;
     private readonly float        _barAngle;
+    private readonly float        _ellipseCos, _ellipseSin, _ellipseB;   // an elliptical galaxy's outline, face-on
+    private readonly float        _cloudSpread;                         // how far up an irregular galaxy's cloud thins to 1/e; 0 for the rest
+    private readonly float        _ballHeight;                          // and its height, as a share of its longest radius
 
     public GalaxyMath(GalaxyMathParams p)
     {
@@ -99,32 +103,36 @@ internal sealed class GalaxyMath
         _spiralSide    = new SimplexNoise(p.Seed ^ 0xDEADBEEFCAFEBABEUL);
         _irregularSide = new SimplexNoise(p.Seed ^ 0xFF00FF00FF00FF00UL);
         _barAngle      = (p.Seed & 0xFFFF) / 65536.0f * Pi;
-        Realistic      = p.Model == GalaxyModel.Realistic;
-        DiskHeight     = (Realistic ? RealDiskHeight(p.Age, p.BulgeFactor) : BaseDiskHeight(p)) * p.DiskThickness;
-        Empty          = Realistic ? RealEmptyBelow : MinChunkDensity;
+        Ball           = p.GalaxyType == (int)GalaxyType.Elliptical;
+        (_ellipseCos, _ellipseSin, _ellipseB) = EllipseShape();
+        _ballHeight    = EllipseHeight();
+        _cloudSpread   = Spread((GalaxyType)p.GalaxyType, p.DiskThickness);
+        DiskHeight     = Ball ? 0.5f * _ballHeight : Cloud ? 0.93f * _cloudSpread : BaseDiskHeight(p.Age, p.BulgeFactor) * p.DiskThickness;
     }
 
     public static GalaxyMath For(GalaxyParams p) => new(GalaxyMathParams.From(p));
 
-    public bool Realistic { get; }
+    /// Whether the stars fill a ball (an elliptical galaxy) rather than a disk.
+    public bool Ball { get; }
 
-    /// Below this 3-D density a chunk is empty.
-    public float Empty { get; }
+    /// Whether they fill a thick, patchy cloud (an irregular galaxy).
+    public bool Cloud => _cloudSpread > 0.0f;
 
-    /// The disk's scale height before DiskThickness: it grows with age and bulge size.
-    internal static float BaseDiskHeight(GalaxyMathParams p) => 0.04f + p.Age * 0.02f + p.BulgeFactor * 0.04f;
+    /// How far above and below the plane an irregular galaxy's stars, nebulae and clusters spread; 0 for the other types.
+    internal static float CloudSpread(GalaxyParams p) => Spread(p.Type, p.DiskThickness);
 
-    /// The Realistic thin disk's sech² scale height before DiskThickness: 0.012 (600 ly, a 300 ly
+    private static float Spread(GalaxyType type, float thickness) => type == GalaxyType.Irregular ? CloudHeight * thickness : 0.0f;
+
+    /// The thin disk's sech² scale height before DiskThickness: 0.012 (600 ly, a 300 ly
     /// exponential scale height) for a mature Milky Way, a little more for older or bulgier galaxies.
-    internal static float RealDiskHeight(int age, float bulgeFactor) => 0.008f + age * 0.002f + bulgeFactor * 0.01f;
+    internal static float BaseDiskHeight(int age, float bulgeFactor) => 0.008f + age * 0.002f + bulgeFactor * 0.01f;
 
     /// <summary>
-    /// How high above the plane globular clusters must sit to be clear of the disk: Classic's disk height,
-    /// or the Realistic thick disk's.
+    /// How high above the plane globular clusters must sit to be clear of the thick
+    /// disk. A ball or a cloud has no disk to be clear of.
     /// </summary>
-    internal static float ClusterDiskHeight(GalaxyParams p) => p.Model == GalaxyModel.Realistic
-        ? RealDiskHeight((int)p.Age, p.BulgeFactor) * ThickScale * p.DiskThickness
-        : (0.04f + (int)p.Age * 0.02f + p.BulgeFactor * 0.04f) * p.DiskThickness;
+    internal static float ClusterDiskHeight(GalaxyParams p) => p.Type is GalaxyType.Elliptical or GalaxyType.Irregular ? 0f
+        : BaseDiskHeight((int)p.Age, p.BulgeFactor) * ThickScale * p.DiskThickness;
 
     private static float Sech2(float x)
     {
@@ -132,12 +140,12 @@ internal sealed class GalaxyMath
         return sech * sech;
     }
 
-    /// The Realistic bulge's 3-D Gaussian width.
+    /// The bulge's 3-D Gaussian width.
     private float BulgeSigma => P.BulgeFactor * BulgeRadiusShare;
-    private float BulgeAmplitude => P.BulgeStrength * P.CoreDensity * BulgePeak;
+    private float BulgeAmplitude => Cloud ? 0.0f : P.BulgeStrength * P.CoreDensity * BulgePeak;
     private float HaloAmplitude => P.HaloStrength * HaloPeak;
 
-    // std::max and std::min exactly, ties and signed zeros included, so results match the C++ bit for bit.
+    // Plain comparisons, quicker than MathF's, which check for NaN.
     private static float Max(float a, float b) => a < b ? b : a;
     private static float Min(float a, float b) => b < a ? b : a;
     private static float Max(float a, float b, float c) => Max(Max(a, b), c);
@@ -146,9 +154,8 @@ internal sealed class GalaxyMath
     // ── viewport helpers ─────────────────────────────────────────────────────
     //
     // All face-on generators take a viewport (vx,vy,vw,vh) in normalised [0,1] galaxy space; the
-    // full galaxy is (0,0,1,1). Noise scale is base/vw, so the coarsest octave spans about the same
-    // share of any viewport and each zoom shows real sub-structure rather than a smooth blob. The
-    // domain warp is clamped to a share of the viewport so the arms stay legible deep in.
+    // full galaxy is (0,0,1,1). The noise has one scale whatever the viewport, the one the point
+    // samples below use to place stars, so a zoomed map shows where the stars really are.
 
     private static float VNx(int x, int w, float vx, float vw)
     {
@@ -250,9 +257,9 @@ internal sealed class GalaxyMath
 
     private void Spiral(Span<float> o, int w, int h, float vx, float vy, float vw, float vh)
     {
-        float noiseScale  = (P.Age == 2 ? 2.5f : 3.0f) / vw;
+        float noiseScale  = P.Age == 2 ? 2.5f : 3.0f;
         float dissipNoise = P.Dissipation * 0.4f;
-        float warpAmp     = P.Dissipation * 0.8f * Min(1.0f, vw / 0.04f);
+        float warpAmp     = P.Dissipation * 0.8f;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
@@ -283,10 +290,22 @@ internal sealed class GalaxyMath
         return (MathF.Cos(eAngle), MathF.Sin(eAngle), 1.0f - eFlat + 0.01f);
     }
 
+    /// How tall an elliptical galaxy is, as a share of its longest radius: the shape its edge-on picture shows.
+    private float EllipseHeight() => 1.0f - ((P.Seed >> 16) & 0xFF) / 510.0f * 0.6f + 0.01f;
+
+    /// How far out in the ball a point is: 0 at the centre, 1 at its surface.
+    private float BallRadius(float x, float y, float z)
+    {
+        float ex =  x*_ellipseCos + z*_ellipseSin;
+        float ez = (-x*_ellipseSin + z*_ellipseCos) / _ellipseB;
+        float ey = y / _ballHeight;
+        return MathF.Sqrt(ex*ex + ey*ey + ez*ez);
+    }
+
     private void Elliptical(Span<float> o, int w, int h, float vx, float vy, float vw, float vh)
     {
-        var (cosE, sinE, axisB) = EllipseShape();
-        float noiseScale = 2.5f / vw;
+        var (cosE, sinE, axisB) = (_ellipseCos, _ellipseSin, _ellipseB);
+        const float noiseScale = 2.5f;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
@@ -307,7 +326,7 @@ internal sealed class GalaxyMath
 
     private void Lenticular(Span<float> o, int w, int h, float vx, float vy, float vw, float vh)
     {
-        float noiseScale = 2.5f / vw;
+        const float noiseScale = 2.5f;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
@@ -329,7 +348,7 @@ internal sealed class GalaxyMath
 
     private void Irregular(Span<float> o, int w, int h, float vx, float vy, float vw, float vh)
     {
-        float s1 = 1.8f / vw, s2 = 5.5f / vw;
+        const float s1 = 1.8f, s2 = 5.5f;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
@@ -360,30 +379,50 @@ internal sealed class GalaxyMath
         }
     }
 
+    /// <summary>
+    /// A vertical cut through the galaxy's centre, along X: the 3-D density stars are placed by, where
+    /// <see cref="SideView"/> is only a picture. Its viewport is like DensityMap's, with height for the
+    /// second axis: the top row is the highest. Density falls off so steeply that the values are on a log
+    /// scale: 0 where there are no stars, 1 as dense as the centre.
+    /// </summary>
+    public void Section(Span<float> output, int width, int height, float vx = 0, float vy = 0, float vw = 1, float vh = 1)
+    {
+        if (output.Length < width * height) throw new ArgumentException("The output is smaller than width × height.", nameof(output));
+        float range = MathF.Log(Max(DensityAt(0f, 0f, 0f) / Empty, 1.001f));
+        for (int x = 0; x < width; x++)
+        {
+            float nx = VNx(x, width, vx, vw), plane = SampleDensity(nx, 0f);
+            for (int y = 0; y < height; y++)
+            {
+                float d = ChunkDensity(plane, nx, -VNy(y, height, vy, vh), 0f);
+                output[y*width+x] = d <= Empty ? 0f : Min(MathF.Log(d / Empty) / range, 1f);
+            }
+        }
+    }
+
     private void SpiralSide(Span<float> o, int w, int h)
     {
         float diskHeight = DiskHeight;
         float diskRadius = 0.75f;
-        // Realistic: a compact bulge flattened by BulgeThickness, and a dust lane as thin as the disk.
-        float bulgeR     = Realistic ? BulgeSigma * 2.0f : P.BulgeFactor * 0.6f + 0.04f;
-        float bulgeFlat  = Realistic ? P.BulgeThickness : 0.6f;
-        float lane       = Realistic ? diskHeight * 0.5f : 0.013f;
+        // A compact bulge flattened by BulgeThickness, and a dust lane as thin as the disk.
+        float bulgeR     = BulgeSigma * 2.0f;
+        float bulgeFlat  = P.BulgeThickness;
+        float lane       = diskHeight * 0.5f;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
             float r = 2.0f*x/(w-1) - 1.0f;
             float z = 2.0f*y/(h-1) - 1.0f;
 
-            float sech  = 1.0f / MathF.Cosh(z / diskHeight);
-            float layer = Realistic ? Min(Sech2(z / diskHeight) + ThickShare * Sech2(z / (diskHeight * ThickScale)), 1.0f) : sech * sech;
-            float disk  = Realistic ? MathF.Exp(-MathF.Abs(r) / diskRadius) * layer : MathF.Exp(-MathF.Abs(r) / diskRadius) * sech * sech;
+            float layer = Min(Sech2(z / diskHeight) + ThickShare * Sech2(z / (diskHeight * ThickScale)), 1.0f);
+            float disk  = MathF.Exp(-MathF.Abs(r) / diskRadius) * layer;
             float bDist = MathF.Sqrt(r*r + (z/bulgeFlat)*(z/bulgeFlat));
             float bulge = P.BulgeStrength * MathF.Exp(-bDist / bulgeR);
             float n     = (_spiralSide.Octave2D(r*5.0f, z*5.0f, 3, 0.5f) + 1.0f) * 0.5f;
 
             float d = Max(disk*P.ArmDensity, bulge*P.CoreDensity);
-            // Realistic: the patchy glow only where there are stars, not filling the space above the disk.
-            d += n * P.Dissipation * 0.12f * (Realistic ? Min(layer * 4.0f, 1.0f) : 1.0f);
+            // The patchy glow only where there are stars, not filling the space above the disk.
+            d += n * P.Dissipation * 0.12f * Min(layer * 4.0f, 1.0f);
             d  = Min(d, 1.0f);
 
             float dustLane  = MathF.Exp(-z*z / (2.0f * lane * lane));
@@ -397,8 +436,7 @@ internal sealed class GalaxyMath
 
     private void EllipticalSide(Span<float> o, int w, int h)
     {
-        float eFlat = ((P.Seed >> 16) & 0xFF) / 510.0f;
-        float axisB = 1.0f - eFlat * 0.6f + 0.01f;
+        float axisB = _ballHeight;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
@@ -413,19 +451,18 @@ internal sealed class GalaxyMath
 
     private void LenticularSide(Span<float> o, int w, int h)
     {
-        // Realistic: a lenticular's disk is thicker than a spiral's, its bulge bigger.
-        float diskHeight = Realistic ? DiskHeight * 1.5f : (0.07f + P.BulgeFactor * 0.05f) * P.DiskThickness;
+        // A lenticular's disk is thicker than a spiral's, its bulge bigger.
+        float diskHeight = DiskHeight * 1.5f;
         float diskRadius = 0.70f;
-        float bulgeR     = Realistic ? BulgeSigma * 1.8f : P.BulgeFactor * 0.55f + 0.05f;
-        float bulgeFlat  = Realistic ? P.BulgeThickness * 1.15f : 0.7f;
+        float bulgeR     = BulgeSigma * 1.8f;
+        float bulgeFlat  = P.BulgeThickness * 1.15f;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
             float r = 2.0f*x/(w-1) - 1.0f;
             float z = 2.0f*y/(h-1) - 1.0f;
-            float sech  = 1.0f / MathF.Cosh(z / diskHeight);
-            float layer = Realistic ? Min(Sech2(z / diskHeight) + ThickShare * Sech2(z / (diskHeight * ThickScale)), 1.0f) : sech * sech;
-            float disk  = Realistic ? MathF.Exp(-MathF.Abs(r) / diskRadius) * layer : MathF.Exp(-MathF.Abs(r) / diskRadius) * sech * sech;
+            float layer = Min(Sech2(z / diskHeight) + ThickShare * Sech2(z / (diskHeight * ThickScale)), 1.0f);
+            float disk  = MathF.Exp(-MathF.Abs(r) / diskRadius) * layer;
             float bDist = MathF.Sqrt(r*r + (z/bulgeFlat)*(z/bulgeFlat));
             float bulge = P.BulgeStrength * MathF.Exp(-bDist / bulgeR);
             float d = Max(disk*P.ArmDensity, bulge*P.CoreDensity);
@@ -436,7 +473,7 @@ internal sealed class GalaxyMath
 
     private void IrregularSide(Span<float> o, int w, int h)
     {
-        float spread = 0.18f * P.DiskThickness;
+        float spread = _cloudSpread;
 
         for (int y = 0; y < h; y++) for (int x = 0; x < w; x++)
         {
@@ -486,7 +523,7 @@ internal sealed class GalaxyMath
 
     private float SampleElliptical(float nx, float nz)
     {
-        var (cosE, sinE, axisB) = EllipseShape();
+        var (cosE, sinE, axisB) = (_ellipseCos, _ellipseSin, _ellipseB);
         float ex =  nx*cosE + nz*sinE;
         float ez = (-nx*sinE + nz*cosE) / axisB;
         float re = MathF.Sqrt(ex*ex + ez*ez);
@@ -524,44 +561,43 @@ internal sealed class GalaxyMath
     public RegionType ClassifyRegion(float cx, float cy, float cz)
     {
         float r2d   = MathF.Sqrt(cx*cx + cz*cz);
-        float r3d   = MathF.Sqrt(cx*cx + cy*cy + cz*cz);
         float diskH = DiskHeight;
 
-        if (Realistic)
-        {
-            // Halo: beyond the thick disk, or far out and off the thin one
-            if (MathF.Abs(cy) > diskH * ThickScale * 3.0f || (r2d > 0.55f && MathF.Abs(cy) > diskH * 6.0f))
-                return RegionType.Halo;
-            // Bulge: within two widths of its flattened centre
-            float q = P.BulgeThickness;
-            float sigma = BulgeSigma;
-            if (cx*cx + cz*cz + (cy/q)*(cy/q) < 4.0f * sigma * sigma)
-                return RegionType.Bulge;
-        }
-        else
-        {
-            // Halo: well above or below the disk, or far out and off the plane
-            if (MathF.Abs(cy) > diskH * 4.0f || (r2d > 0.55f && MathF.Abs(cy) > diskH * 1.5f))
-                return RegionType.Halo;
+        // An elliptical galaxy is old stars all through, with no arms and nowhere stars are forming
+        if (Ball) return BallRadius(cx, cy, cz) < 1.0f ? RegionType.Bulge : RegionType.Halo;
 
-            // Bulge: the central sphere
-            float bulgeR = P.BulgeFactor * 0.6f + 0.04f;
-            if (r3d < bulgeR * 1.8f)
-                return RegionType.Bulge;
+        // An irregular galaxy: stars forming wherever its cloud is thick, older ones where it thins out
+        if (Cloud)
+        {
+            if (r2d >= 1.0f || MathF.Abs(cy) > 2.0f * _cloudSpread) return RegionType.Halo;
+            return Populated(CloudDensity(SampleDensity(cx, cz), cx, cy, cz), cx, cz, r2d);
         }
 
-        float d2d = SampleDensity(cx, cz);
+        // Halo: beyond the thick disk, or far out and off the thin one
+        if (MathF.Abs(cy) > diskH * ThickScale * 3.0f || (r2d > 0.55f && MathF.Abs(cy) > diskH * 6.0f))
+            return RegionType.Halo;
 
-        // Void: in the plane but very sparse
-        if (d2d < 0.06f)
+        // Bulge: within two widths of its flattened centre
+        float q = P.BulgeThickness, sigma = BulgeSigma;
+        if (cx*cx + cz*cz + (cy/q)*(cy/q) < 4.0f * sigma * sigma)
+            return RegionType.Bulge;
+
+        return Populated(SampleDensity(cx, cz), cx, cz, r2d);
+    }
+
+    /// The environment among a galaxy's disk or cloud of stars, by how dense (0–1) it is there.
+    private RegionType Populated(float density, float cx, float cz, float r2d)
+    {
+        // Void: very sparse
+        if (density < 0.06f)
             return RegionType.Void;
 
-        // Nursery: peak arm density with a young-star noise trigger, on its own seed so nurseries
+        // Nursery: peak arm density (or the thick of a cloud, which has no arms to crowd it) with a young-star noise trigger, on its own seed so nurseries
         // don't just echo the arm shape
-        if (d2d > 0.60f && r2d > 0.08f && _nursery.Noise2D(cx * 14.0f, cz * 14.0f) > 0.38f)
+        if (density > (Cloud ? 0.42f : 0.60f) && r2d > 0.08f && _nursery.Noise2D(cx * 14.0f, cz * 14.0f) > 0.38f)
             return RegionType.Nursery;
 
-        return d2d > 0.28f ? RegionType.DiskArm : RegionType.DiskInter;
+        return density > 0.28f ? RegionType.DiskArm : RegionType.DiskInter;
     }
 
     // ── stars ────────────────────────────────────────────────────────────────
@@ -606,26 +642,15 @@ internal sealed class GalaxyMath
         return SpectralClass.BlackHole;
     }
 
-    /// Below this a chunk is empty: the far halo, beyond the disk's edge.
-    private const float MinChunkDensity = 0.002f;
-
     /// The index whose hash rolls a sparse chunk's fractional star (see StarCount). No star uses it.
     private const int CountRollIndex = -1;
 
-    /// The most stars a Classic chunk can hold at this StarDensity.
-    public static int ChunkCapacity(int maxStars, float starDensity) =>
-        starDensity <= 1.0f ? maxStars : (int)MathF.Ceiling(maxStars * starDensity);
-
     /// The stars a chunk of density 1 is expected to hold.
-    public float StarsPerDensity(int maxStars) => maxStars * P.StarDensity * (Realistic ? RealDensityScale : 1.0f);
+    public float StarsPerDensity(int maxStars) => maxStars * P.StarDensity;
 
     /// The most stars any chunk of this galaxy can hold.
-    public int Capacity(int maxStars) => Realistic
-        ? (int)MathF.Ceiling(StarsPerDensity(maxStars) * ((1.0f + ThickShare) * RadialNorm + BulgeAmplitude + HaloAmplitude)) + 1
-        : ChunkCapacity(maxStars, P.StarDensity);
-
-    /// Whether counts round to the nearest (Classic at StarDensity 1 or more, as it always did) or roll for their fraction.
-    public bool RoundsToNearest => !Realistic && P.StarDensity >= 1.0f;
+    public int Capacity(int maxStars) =>
+        (int)MathF.Ceiling(StarsPerDensity(maxStars) * ((Ball ? BallPeak : Cloud ? 2.0f * CloudPeak : (1.0f + ThickShare) * RadialNorm) + BulgeAmplitude + HaloAmplitude)) + 1;
 
     /// <summary>
     /// The stars in the chunk at (chunkX, chunkY, chunkZ), whose centre is (chunkX, chunkY, chunkZ) × chunkSize
@@ -698,50 +723,78 @@ internal sealed class GalaxyMath
     /// The same, given the plane's density beneath the point (for a whole column at once).
     internal float ChunkDensity(float density2d, float cx, float cy, float cz)
     {
-        if (Realistic)
+        if (Ball)
         {
-            // Thin and thick disks over the plane's density, a flattened Gaussian bulge, and a
-            // spherical halo: the components add, as stars do.
-            float radial = RadialNorm * MathF.Exp(-MathF.Sqrt(cx*cx + cz*cz) / RadialScale);
-            float disk = density2d * radial * (Sech2(cy / DiskHeight) + ThickShare * Sech2(cy / (DiskHeight * ThickScale)));
-            float q = P.BulgeThickness, sigma = BulgeSigma;
-            float rb2 = cx*cx + cz*cz + (cy/q)*(cy/q);
-            float bulge = BulgeAmplitude * MathF.Exp(-rb2 / (2.0f * sigma * sigma));
-            float halo = HaloAmplitude * MathF.Exp(-MathF.Sqrt(cx*cx + cy*cy + cz*cz) / HaloScale);
-            return disk + bulge + halo;
+            // The ball, thinning to nothing at its surface; the bulge as its denser core, in the same
+            // shape; and the halo round it.
+            float re = BallRadius(cx, cy, cz), core = BulgeSigma;
+            float ball = re < 1.0f ? BallPeak * Min(MathF.Exp(-4.0f*re*re) + 0.35f*MathF.Exp(-1.8f*re), 1.0f) * (1.0f - re*re) : 0.0f;
+            return ball + BulgeAmplitude * MathF.Exp(-re*re / (2.0f * core * core))
+                        + HaloAmplitude * MathF.Exp(-MathF.Sqrt(cx*cx + cy*cy + cz*cz) / HaloScale);
         }
 
-        // The disk's vertical sech² profile over the plane's density
-        float sech  = 1.0f / MathF.Cosh(cy / DiskHeight);
-        float d3d   = density2d * sech * sech;
+        if (Cloud)
+            return CloudPeak * CloudDensity(density2d, cx, cy, cz)
+                 + HaloAmplitude * MathF.Exp(-MathF.Sqrt(cx*cx + cy*cy + cz*cz) / HaloScale);
 
-        // The spherical bulge reaches out of the plane everywhere within it
-        float r3 = MathF.Sqrt(cx*cx + cy*cy + cz*cz);
-        float bulgeSph = P.BulgeStrength * P.CoreDensity
-                       * MathF.Exp(-r3*r3 / (2.0f * P.BulgeFactor * P.BulgeFactor));
-        return Max(d3d, bulgeSph);
+        // Thin and thick disks over the plane's density, a flattened Gaussian bulge, and a
+        // spherical halo: the components add, as stars do.
+        float radial = RadialNorm * MathF.Exp(-MathF.Sqrt(cx*cx + cz*cz) / RadialScale);
+        float disk = density2d * radial * (Sech2(cy / DiskHeight) + ThickShare * Sech2(cy / (DiskHeight * ThickScale)));
+        float q = P.BulgeThickness, sigma = BulgeSigma;
+        float rb2 = cx*cx + cz*cz + (cy/q)*(cy/q);
+        float bulge = BulgeAmplitude * MathF.Exp(-rb2 / (2.0f * sigma * sigma));
+        float halo = HaloAmplitude * MathF.Exp(-MathF.Sqrt(cx*cx + cy*cy + cz*cz) / HaloScale);
+        return disk + bulge + halo;
+    }
+
+    /// <summary>
+    /// An irregular galaxy's cloud at a point, from 0 to 2: the plane's density beneath it, thinning with height
+    /// and towards the edge, and broken into clumps (1 on average) as its edge-on picture is.
+    /// </summary>
+    private float CloudDensity(float density2d, float x, float y, float z)
+    {
+        float smooth = density2d * Max(0.0f, 1.0f - x*x - z*z) * MathF.Exp(-y*y / (_cloudSpread * _cloudSpread));
+        if (smooth < 1e-6f) return 0.0f;    // far above any star: spare the noise
+        // The noise is flat, so two sheets of it at right angles make the clumps solid.
+        float clumps = _irregularSide.Octave2D(x*2.5f, y*2.5f, 4, 0.6f) + _irregularSide.Octave2D(z*2.5f + 50.0f, y*2.5f + 50.0f, 4, 0.6f);
+        return smooth * (1.0f + 0.5f * clumps);
     }
 
     /// The 3-D density at any point in the galaxy (before StarDensity); under <see cref="Empty"/>, no stars.
     public float DensityAt(float x, float y, float z) => ChunkDensity(x, y, z);
 
     /// <summary>
-    /// How many stars a chunk of this density holds. At StarDensity 1 or more it's rounded to the
-    /// nearest, as it always was. Below 1 (a sparse galaxy) rounding would empty every chunk that
-    /// expects less than half a star, so instead each chunk rolls its fractional star, from its own hash.
+    /// A height to pick a star at, above or below a point in the plane: 0 for a disk, whose stars are all
+    /// near the plane, and in a ball or a cloud anywhere in the column, in proportion to its stars there.
+    /// <paramref name="roll"/> is from 0 up to 1.
+    /// </summary>
+    internal float PickHeight(float x, float z, float roll)
+    {
+        if (!Ball && !Cloud) return 0.0f;
+        const int steps = 128;
+        Span<float> sums = stackalloc float[steps];
+        float sum = 0.0f, top = Ball ? _ballHeight : 2.5f * _cloudSpread, step = 2.0f * top / steps;
+        float plane = SampleDensity(x, z);
+        for (int i = 0; i < steps; i++) sums[i] = sum += ChunkDensity(plane, x, (i + 0.5f) * step - top, z);
+        if (sum <= 0.0f) return 0.0f;
+        float target = roll * sum;
+        int at = 0;
+        while (at < steps - 1 && sums[at] <= target) at++;
+        float before = at > 0 ? sums[at - 1] : 0.0f;
+        return (at + (target - before) / (sums[at] - before)) * step - top;
+    }
+
+    /// <summary>
+    /// How many stars a chunk of this density holds. Rounding would empty every chunk that expects less than
+    /// half a star, so each chunk rolls its fractional star, from its own hash.
     /// </summary>
     private int StarCount(float d3d, long chunkX, long chunkY, long chunkZ, int maxStars)
     {
-        float expected = Realistic ? d3d * StarsPerDensity(maxStars) : d3d * maxStars * P.StarDensity;
-        int count;
-        if (RoundsToNearest)
-            count = (int)(expected + 0.5f);
-        else
-        {
-            count = (int)expected;
-            float roll = (StarHash(chunkX, chunkY, chunkZ, CountRollIndex, P.Seed) & 0xFFFFFF) / (float)0x1000000;
-            if (roll < expected - count) count++;
-        }
+        float expected = d3d * StarsPerDensity(maxStars);
+        int count = (int)expected;
+        float roll = (StarHash(chunkX, chunkY, chunkZ, CountRollIndex, P.Seed) & 0xFFFFFF) / (float)0x1000000;
+        if (roll < expected - count) count++;
         return Math.Min(count, Capacity(maxStars));
     }
 
@@ -752,26 +805,14 @@ internal sealed class GalaxyMath
     /// </summary>
     public float VerticalExtent()
     {
-        if (Realistic)
-        {
-            // Each of the four parts under a quarter of the threshold, so their sum is under it. The
-            // plane's density (with its radial weight) is at most RadialNorm, and |y| is no more than
-            // any distance from the centre.
-            float t = RealEmptyBelow / 4.0f;
-            float thin = DiskHeight * MathF.Acosh(MathF.Sqrt(RadialNorm / t));
-            float thick = ThickShare * RadialNorm > t ? DiskHeight * ThickScale * MathF.Acosh(MathF.Sqrt(ThickShare * RadialNorm / t)) : 0.0f;
-            float bulgeTop = BulgeAmplitude > t ? P.BulgeThickness * BulgeSigma * MathF.Sqrt(2.0f * MathF.Log(BulgeAmplitude / t)) : 0.0f;
-            float haloTop = HaloAmplitude > t ? HaloScale * MathF.Log(HaloAmplitude / t) : 0.0f;
-            return MathF.Max(MathF.Max(thin, thick), MathF.Max(bulgeTop, haloTop)) * 1.01f;
-        }
-
-        // sech²(y/h) < MinChunkDensity once y > h·acosh(1/√MinChunkDensity); the plane's density is at most 1
-        float disk  = DiskHeight * MathF.Acosh(1.0f / MathF.Sqrt(MinChunkDensity));
-        float peak  = P.BulgeStrength * P.CoreDensity;
-        float bulge = peak > MinChunkDensity
-            ? MathF.Abs(P.BulgeFactor) * MathF.Sqrt(2.0f * MathF.Log(peak / MinChunkDensity))
-            : 0.0f;
-        // A little headroom for float rounding at the boundary
-        return MathF.Max(disk, bulge) * 1.01f;
+        // Each of the four parts under a quarter of the threshold, so their sum is under it. The
+        // plane's density (with its radial weight) is at most RadialNorm, and |y| is no more than
+        // any distance from the centre.
+        float t = Empty / 4.0f;
+        float thin = Ball ? _ballHeight : Cloud ? _cloudSpread * MathF.Sqrt(MathF.Log(2.0f * CloudPeak / t)) : DiskHeight * MathF.Acosh(MathF.Sqrt(RadialNorm / t));
+        float thick = !Ball && !Cloud && ThickShare * RadialNorm > t ? DiskHeight * ThickScale * MathF.Acosh(MathF.Sqrt(ThickShare * RadialNorm / t)) : 0.0f;
+        float bulgeTop = BulgeAmplitude > t ? (Ball ? _ballHeight : P.BulgeThickness) * BulgeSigma * MathF.Sqrt(2.0f * MathF.Log(BulgeAmplitude / t)) : 0.0f;
+        float haloTop = HaloAmplitude > t ? HaloScale * MathF.Log(HaloAmplitude / t) : 0.0f;
+        return MathF.Max(MathF.Max(thin, thick), MathF.Max(bulgeTop, haloTop)) * 1.01f;
     }
 }

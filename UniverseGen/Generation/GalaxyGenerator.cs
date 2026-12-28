@@ -32,8 +32,7 @@ public class GalaxyGenerator
     /// <summary>
     /// Generates a zoomed view of a sub-region of the galaxy.
     /// region is in normalised [0,1] coordinates relative to the full galaxy extent.
-    /// Noise scale is boosted proportionally so the result shows genuine new structure
-    /// rather than just a magnified version of the top-level image.
+    /// It's the same galaxy as the whole map, sampled more finely, so it shows where the stars really are.
     /// </summary>
     public Galaxy GenerateZoomedView(GalaxyParams parms, RegionF region,
                                      int zoomLevel, int resolution = DefaultResolution)

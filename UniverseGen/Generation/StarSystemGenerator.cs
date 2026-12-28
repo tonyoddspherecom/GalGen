@@ -93,7 +93,7 @@ public sealed class StarSystemGenerator
         {
             // Companions tend to be same class or cooler (realistic mass ratio)
             var companionClass = LowerClass(star.Class, ref seed);
-            float massSol      = CompanionMassSol(companionClass);
+            float massSol      = StarSystem.TypicalMassSolar(companionClass);
             float orbit        = 30f + NextFloat(ref seed) * 770f;   // 30–800 AU (wide binary)
             string suffix      = i == 0 ? " B" : " C";
             result[i] = new CompanionStar(companionClass, massSol, orbit, designation + suffix);
@@ -109,19 +109,6 @@ public sealed class StarSystemGenerator
         int idx  = Math.Min((int)primary + step, (int)SpectralClass.M);
         return (SpectralClass)idx;
     }
-
-    private static float CompanionMassSol(SpectralClass cls) => cls switch
-    {
-        SpectralClass.O          => 20f,
-        SpectralClass.B          =>  5f,
-        SpectralClass.A          =>  2f,
-        SpectralClass.F          => 1.3f,
-        SpectralClass.G          =>  1f,
-        SpectralClass.K          => 0.7f,
-        SpectralClass.M          => 0.3f,
-        SpectralClass.WhiteDwarf => 0.7f,
-        _                        => 1.0f,
-    };
 
     // ── bodies (planets + belts) ───────────────────────────────────────────────
 
@@ -154,23 +141,28 @@ public sealed class StarSystemGenerator
             if (r > rMax) break;
         }
 
-        // ── maybe insert a hot Jupiter ─────────────────────────────────────
-        // ~1 % of systems have a gas giant that migrated inward of the snow line.
+        // ── maybe a hot Jupiter ────────────────────────────────────────────
+        // ~1 % of systems have a gas giant that migrated in to the innermost orbit.
         bool hotJupiter = NextFloat(ref seed) < 0.01f && lum > 0.1f;
 
         // ── build bodies in orbital order ──────────────────────────────────
         var bodies = new List<StarSystemBody>(orbits.Count + 1);
         char letter = 'b';
 
-        foreach (float orbit in orbits)
+        for (int i = 0; i < orbits.Count; i++)
         {
+            float orbit   = orbits[i];
             bool inHz     = hzIn > 0f && orbit >= hzIn && orbit <= hzOut;
             bool pastSnow = orbit >= snow;
 
             // Determine body type
             BodyType type;
             float    mass;
-            if (!pastSnow || (hotJupiter && orbit < snow && NextFloat(ref seed) < 0.15f))
+            if (hotJupiter && i == 0)
+            {
+                (type, mass) = (BodyType.GasGiant, 95f + NextFloat(ref seed) * 855f);   // Saturn – three Jupiters
+            }
+            else if (!pastSnow)
             {
                 (type, mass) = AssignRockyBody(orbit, hzIn, hzOut, snow, ref seed);
             }
@@ -185,7 +177,8 @@ public sealed class StarSystemGenerator
             float   tempFin = ApplyGreenhouse(tempEq, atm);
             var     surface = AssignSurface(type, mass, age, ref seed);
             float   gravity = mass / (radius * radius);
-            int     moons   = RollMoons(type, mass, ref seed);
+            int     moons   = Math.Min(RollMoons(type, mass, ref seed),
+                                       MoonGenerator.MaxMoons(orbit, mass, radius, StarSystem.TypicalMassSolar(star.Class)));
             bool    rings   = RollRings(type, ref seed);
 
             bodies.Add(new StarSystemBody(
@@ -319,6 +312,9 @@ public sealed class StarSystemGenerator
 
         return type switch
         {
+            // First, so it isn't lost to the desert rule below.
+            BodyType.Terrestrial or BodyType.Desert when inHz =>
+                RollHzAtmosphere(cls, age, ref seed),
             BodyType.GasGiant  => AtmosphereType.Thick,
             BodyType.IceGiant  => AtmosphereType.Thick,
             BodyType.Lava      => AtmosphereType.None,
@@ -328,8 +324,6 @@ public sealed class StarSystemGenerator
                                 : f < 0.80f ? AtmosphereType.Thin
                                             : AtmosphereType.Toxic,
             BodyType.OceanWorld => f < 0.15f ? AtmosphereType.Thick : AtmosphereType.Breathable,
-            BodyType.Terrestrial or BodyType.Desert when inHz =>
-                RollHzAtmosphere(cls, age, ref seed),
             _ => f < 0.40f ? AtmosphereType.None
                : f < 0.70f ? AtmosphereType.Thin
                             : AtmosphereType.Toxic,

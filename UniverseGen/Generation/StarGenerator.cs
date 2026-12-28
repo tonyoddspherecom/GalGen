@@ -8,14 +8,12 @@ public sealed class StarGenerator
     public const float DefaultChunkLightYears = 10f;
 
     /// Side length of each chunk cube in galaxy normalised units.
-    /// 0.0002 = 10 ly/side at the default 50,000 ly radius — calibrated for
-    /// realistic solar-neighbourhood stellar density (~0.14 stars/ly³).
+    /// 0.0002 = 10 ly/side at the default 50,000 ly radius.
     public float ChunkSize { get; init; } = 0.0002f;
 
-    /// Stars generated at density = 1.0 (galactic centre peak), before
-    /// <see cref="GalaxyParams.StarDensity"/>.
-    /// 200 stars in a 10 ly cube = 0.2/ly³ — close to real arm density.
-    public int MaxStarsPerChunk { get; init; } = 200;
+    /// The stars a chunk of density 1 holds, before <see cref="GalaxyParams.StarDensity"/>: 40 in a 10 ly
+    /// cube is 0.04/ly³. The galaxy's centre is several times denser, the Sun's neighbourhood about a tenth.
+    public int MaxStarsPerChunk { get; init; } = 40;
 
     // The last galaxy's maths (its noise tables), reused for as long as its params don't change.
     private GalaxyMath? _math;

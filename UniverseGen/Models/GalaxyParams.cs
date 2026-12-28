@@ -2,20 +2,6 @@ namespace UniverseGen.Models;
 
 public enum GalaxyAge  { Young, Mature, Old }
 
-/// <summary>
-/// How a galaxy is built in depth, and how many stars it has. The face-on shapes and maps are the
-/// same in both.
-/// </summary>
-public enum GalaxyModel
-{
-    /// GalGen's original model, kept exactly: every galaxy made before the Realistic model, and every
-    /// code shared from then, is this one. A thick disk, a big spherical bulge, and about fifty times
-    /// the real density of stars.
-    Classic = 0,
-    /// Real structure and numbers: a thin disk and a thick one, a compact flattened bulge, a faint
-    /// halo, and a few hundred billion stars in a Milky Way. The default.
-    Realistic = 1,
-}
 public enum GalaxyType { Spiral, Elliptical, Lenticular, Irregular }
 
 /// <summary>
@@ -49,26 +35,25 @@ public class GalaxyParams
 
     // ── scale ─────────────────────────────────────────────────────────────────
     // The shape above is the same at any size: these set how big the galaxy is, how thick its disk,
-    // and how crowded with stars. The defaults are a Milky Way: they give exactly the galaxy GalGen
-    // always has, so existing seeds and codes keep their stars.
+    // and how crowded with stars. The defaults are a Milky Way.
 
     /// The galaxy's radius in light years, which is one normalised unit. 50,000 is a Milky Way.
     public float      RadiusLightYears { get; set; } = 50_000f;
     /// Multiplies the disk's thickness (its scale height, which grows with age and bulge).
     /// Below 1 is flatter: 0.1 is a very thin disk, easy to read top-down. The bulge keeps its shape.
+    /// For an irregular galaxy it's the thickness of its cloud. An elliptical one has no disk, so it changes nothing.
     public float      DiskThickness    { get; set; } = 1.0f;
-    /// Multiplies how many stars a region holds. 1 is about the Sun's neighbourhood (~0.14 stars a
-    /// cubic light year in the arms); 0.01 is a hundredth as many. Below 1, chunks expecting less than
-    /// one star roll for it rather than round it away, so a sparse galaxy still has its faint scatter.
+    /// Multiplies how many stars a region holds. 1 is a Milky Way's; 0.01 is a hundredth as many.
+    /// Chunks expecting less than one star roll for it rather than round it away, so a sparse galaxy still
+    /// has its faint scatter.
     public float      StarDensity      { get; set; } = 1.0f;
-    /// Realistic model: the bulge's height as a share of its width. 0.6 is a Milky Way's; lower flattens
+    /// The bulge's height as a share of its width. 0.6 is a Milky Way's; lower flattens
     /// it into the disk (with DiskThickness, for a galaxy that's flat all over).
+    /// Only for a spiral or lenticular galaxy: an elliptical one's core has its ball's shape, and an irregular one has none.
     public float      BulgeThickness   { get; set; } = 0.6f;
-    /// Realistic model: the faint spherical halo of old stars round the galaxy. 1 is a Milky Way's (about
+    /// The faint spherical halo of old stars round the galaxy. 1 is a Milky Way's (about
     /// one star in two hundred); 0 has none, so no star is far from the plane.
     public float      HaloStrength     { get; set; } = 1.0f;
-    /// How the galaxy is built in depth: see <see cref="GalaxyModel"/>.
-    public GalaxyModel Model           { get; set; } = GalaxyModel.Realistic;
 
     /// A distance in normalised galaxy units, in light years.
     public float ToLightYears(float normalised) => normalised * RadiusLightYears;
@@ -104,7 +89,6 @@ public class GalaxyParams
         Require(StarDensity >= 0f && StarDensity <= 100f, $"{nameof(StarDensity)} must be 0 to 100");
         Require(BulgeThickness > 0f && BulgeThickness <= 4f, $"{nameof(BulgeThickness)} must be above 0, and at most 4");
         Require(HaloStrength >= 0f && HaloStrength <= 100f, $"{nameof(HaloStrength)} must be 0 to 100");
-        Require(Enum.IsDefined(Model), $"{nameof(Model)} isn't a galaxy model");
     }
 
     /// <summary>
@@ -124,7 +108,7 @@ public class GalaxyParams
         Float(CoreDensity); Float(ArmDensity); Float(BarStrength); Float(BarLength);
         BitConverter.TryWriteBytes(data.AsSpan(n), Seed); n += 8;
         Int(FeatureDensity); Float(RadiusLightYears); Float(DiskThickness); Float(StarDensity);
-        Int((int)Model); Float(BulgeThickness); Float(HaloStrength);
+        Float(BulgeThickness); Float(HaloStrength);
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data.AsSpan(0, n)))[..16].ToLowerInvariant();
     }
 

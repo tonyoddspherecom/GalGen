@@ -13,7 +13,6 @@ public static class StarNames
     {
         // Through long: a negative float cast straight to ulong wraps on .NET 8 but is 0 on .NET 9 and later,
         // which named most stars with a negative coordinate "HD 000000", and named them differently by runtime.
-        // Via long every runtime gives the names .NET 8 always gave.
         ulong h = (ulong)(long)(star.X * 73856093f)
                 ^ (ulong)(long)(star.Y * 19349663f)
                 ^ (ulong)(long)(star.Z * 83492791f);
