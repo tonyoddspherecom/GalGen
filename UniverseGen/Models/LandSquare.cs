@@ -19,13 +19,18 @@ public readonly record struct LandSquare(int Face, int Column, int Row, int Acro
     public const int GroundsInLand = 20, SitesInGround = 6, LandSize = 2048, GroundSize = 2048, SiteSize = 8192;
 
     /// The Land in a direction from the planet's centre, with points about 500 m apart.
-    public static LandSquare Land(float radiusKm, double x, double y, double z) => At(x, y, z, LandsAcross(radiusKm), LandSize);
+    public static LandSquare Land(float radiusKm, double x, double y, double z) => At(x, y, z, AcrossFace(radiusKm, LandStep.Land), LandSize);
     /// The Ground there, with points about 25 m apart.
-    public static LandSquare Ground(float radiusKm, double x, double y, double z) => At(x, y, z, LandsAcross(radiusKm) * GroundsInLand, GroundSize);
+    public static LandSquare Ground(float radiusKm, double x, double y, double z) => At(x, y, z, AcrossFace(radiusKm, LandStep.Ground), GroundSize);
     /// The Site there, with points about a metre apart.
-    public static LandSquare Site(float radiusKm, double x, double y, double z) => At(x, y, z, LandsAcross(radiusKm) * GroundsInLand * SitesInGround, SiteSize);
+    public static LandSquare Site(float radiusKm, double x, double y, double z) => At(x, y, z, AcrossFace(radiusKm, LandStep.Site), SiteSize);
 
-    private static int LandsAcross(float radiusKm) => Math.Max((int)Math.Round(radiusKm * FaceSide / 1024), 1);
+    /// How many squares there are along each side of a face, at each step.
+    public static int AcrossFace(float radiusKm, LandStep step)
+    {
+        int lands = Math.Max((int)Math.Round(radiusKm * FaceSide / 1024), 1);
+        return step switch { LandStep.Planet => 1, LandStep.Land => lands, LandStep.Ground => lands * GroundsInLand, _ => lands * GroundsInLand * SitesInGround };
+    }
 
     /// How long the side of a face is, on average, on a planet with a radius of 1.
     internal const double FaceSide = 1.4472025091165353;

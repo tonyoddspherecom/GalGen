@@ -15,18 +15,19 @@ public sealed partial class PatchGenerator
 {
     /// <summary>Makes a square from a whole planet.</summary>
     /// <param name="planet">The planet that <paramref name="from"/> is of.</param>
-    public LandPatch Generate(StarSystemBody planet, PlanetLand from, LandSquare square, int passes = 4, int threads = 1, CancellationToken cancellationToken = default) =>
-        Make(planet, from, from.RadiusKm, square, passes, threads, cancellationToken);
+    /// <param name="progress">Told how much is done, from 0 to 1.</param>
+    public LandPatch Generate(StarSystemBody planet, PlanetLand from, LandSquare square, int passes = 4, int threads = 1, IProgress<float>? progress = null, CancellationToken cancellationToken = default) =>
+        Make(planet, from, from.RadiusKm, square, passes, threads, progress, cancellationToken);
 
     /// <summary>Makes a square from bigger ones. Squares meet: land and rivers carry on from each to the next, whichever bigger ones they're in.</summary>
     /// <param name="planet">The planet that <paramref name="from"/> are of.</param>
     /// <param name="from">The bigger squares: at least those that <see cref="LandSquare.Needs"/> gives.</param>
-    public LandPatch Generate(StarSystemBody planet, IReadOnlyCollection<LandPatch> from, LandSquare square, int passes = 4, int threads = 1, CancellationToken cancellationToken = default)
+    public LandPatch Generate(StarSystemBody planet, IReadOnlyCollection<LandPatch> from, LandSquare square, int passes = 4, int threads = 1, IProgress<float>? progress = null, CancellationToken cancellationToken = default)
     {
         if (from.Count == 0) throw new ArgumentException("There must be land to start from.", nameof(from));
         LandPatch like = from.First();
         Check(square, like.Metres, like.RadiusKm);
-        return Make(planet, new LandMosaic(square, from), like.RadiusKm, square, passes, threads, cancellationToken);
+        return Make(planet, new LandMosaic(square, from), like.RadiusKm, square, passes, threads, progress, cancellationToken);
     }
 
     private static void Check(LandSquare square, double metres, float radiusKm)
@@ -36,7 +37,7 @@ public sealed partial class PatchGenerator
         if (square.Metres(radiusKm) >= metres * .99) throw new ArgumentOutOfRangeException(nameof(square), "Must be finer than the land it's made from.");
     }
 
-    private static LandPatch Make(StarSystemBody planet, ILand from, float radiusKm, LandSquare square, int passes, int threads, CancellationToken cancellationToken)
+    private static LandPatch Make(StarSystemBody planet, ILand from, float radiusKm, LandSquare square, int passes, int threads, IProgress<float>? progress, CancellationToken cancellationToken)
     {
         Check(square, from.Metres, radiusKm);
         int size = square.Size;
@@ -45,28 +46,40 @@ public sealed partial class PatchGenerator
         var frame = new PatchFrame(square, radiusKm);
         double metres = frame.Metres;
         var world = new WorldGenerator.World(planet);
+        // Each size is four times the work of the one before. One is about what it takes to find the way water runs.
+        double done = 0, total = 0;
+        for (int s = size; s >= 128; s /= 2) total += (double)s * s * (1.5 + passes * 1.75);
+        total += (double)size * size * 4;
+        void Did(int s, double steps) { cancellationToken.ThrowIfCancellationRequested(); progress?.Report((float)Math.Min((done += (double)s * s * steps) / total, 1)); }
+
         Work? work = null;
         for (int s = 128; s <= size; s *= 2)
         {
             work = new Work(world, from, frame.With(s), metres, threads, work);
+            Did(s, 1.5);
             for (int pass = 0; pass < passes; pass++)
             {
-                cancellationToken.ThrowIfCancellationRequested();
                 work.Route();
+                Did(s, 1);
                 work.Drain();
                 work.Collect();
                 work.Wear();
                 work.Creep();
                 work.Settle();
+                Did(s, .75);
             }
         }
-        cancellationToken.ThrowIfCancellationRequested();
         work!.Route();
+        Did(size, 1);
         if (work.Breach()) work.Route();
         work.FillPuddles();
+        Did(size, 1);
         work.Route();
         work.Collect();
-        return work.Finish();
+        Did(size, 1);
+        LandPatch land = work.Finish();
+        Did(size, 1);
+        return land;
     }
 
     /// The square at one size.
