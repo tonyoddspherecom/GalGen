@@ -91,7 +91,7 @@ public sealed partial class PatchGenerator
         private readonly byte[] _down;
         private readonly byte[] _hard;          // how hard the rock is
         private readonly bool[] _sea, _outlet;
-        private readonly float[] _stand;        // how high the bigger land's lakes stand, or NaN
+        private float[]? _stand;                // how high the bigger land's lakes stand, or NaN; or null if there are none
         private readonly int[] _edge;           // the bigger land's cells along each side: top, bottom, left, right
         private int[] _order = [];
         private int _land;
@@ -120,7 +120,7 @@ public sealed partial class PatchGenerator
             _held = new bool[count];
             _led = new byte[count];
             _outlet = new bool[count];
-            _stand = new float[count];
+            _state = new byte[count];
             _edge = new int[_size * 4];
             _runoff = new float[Coarse * Coarse];
             for (int j = 0; j < Coarse; j++)
@@ -161,8 +161,12 @@ public sealed partial class PatchGenerator
             var shore = new float[_size];
             var line = new Line(_frame, row);
             var (columns, rows) = Bends(line);
-            Span<float> beside = stackalloc float[CubeGrid.Ways];
             Span<float> weights = stackalloc float[9];
+            // The bigger land's points round each of this one's, which are the same for many in a row. The last is the one in the middle.
+            Span<float> beside = stackalloc float[9], rivers = stackalloc float[9], lakes = stackalloc float[9];
+            int known = -1;
+            float slope = 0f;
+            bool wet = false;
             for (int i = 0; i < _size; i++)
             {
                 var (cell, right, down) = Under(i, row, columns, rows);
@@ -175,33 +179,56 @@ public sealed partial class PatchGenerator
                 float t = .5f * (.5f - down) * (.5f - down), b = .5f * (.5f + down) * (.5f + down), c = 1f - t - b;
                 (weights[0], weights[1], weights[2], weights[3], weights[4], weights[5], weights[6], weights[7], weights[8]) =
                     (r * c, r * b, m * b, l * b, l * c, l * t, m * t, r * t, m * c);
-                float here = _from.Height(cell), height = here * weights[8], river = River(cell) * weights[8], across = 0f, along = 0f;
-                int corner = -1;
-                for (int way = 0; way < CubeGrid.Ways; way++)
+                if (cell != known)
                 {
-                    int next = _from.Next(cell, way);
-                    if (next < 0) corner = way;
-                    else beside[way] = _from.Height(next);
+                    known = cell;
+                    float here = beside[8] = _from.Height(cell), across = 0f, along = 0f;
+                    rivers[8] = River(cell);
+                    lakes[8] = _from.Lake(cell);
+                    wet = !float.IsNaN(lakes[8]);
+                    int corner = -1;
+                    for (int way = 0; way < CubeGrid.Ways; way++)
+                    {
+                        int next = _from.Next(cell, way);
+                        if (next < 0) { corner = way; rivers[way] = 0f; lakes[way] = float.NaN; continue; }
+                        beside[way] = _from.Height(next);
+                        rivers[way] = River(next);
+                        lakes[way] = _from.Lake(next);
+                        wet |= !float.IsNaN(lakes[way]);
+                    }
+                    // Where only three faces meet, the middle of the three stands in for the fourth.
+                    if (corner >= 0) beside[corner] = (here + beside[corner + 1 & 7] + beside[corner + 7 & 7]) / 3f;
+                    for (int way = 0; way < CubeGrid.Ways; way++)
+                    {
+                        across += beside[way] * CubeGrid.Across[way];
+                        along += beside[way] * CubeGrid.Down[way];
+                    }
+                    slope = MathF.Sqrt(across * across + along * along) / (6f * (float)_from.Metres);
                 }
-                // Where only three faces meet, the middle of the three stands in for the fourth.
-                if (corner >= 0) beside[corner] = (here + beside[corner + 1 & 7] + beside[corner + 7 & 7]) / 3f;
+                float height = beside[8] * weights[8], river = rivers[8] * weights[8];
                 for (int way = 0; way < CubeGrid.Ways; way++)
                 {
-                    int next = _from.Next(cell, way);
-                    float h = beside[way];
-                    height += h * weights[way];
-                    if (next >= 0) river += River(next) * weights[way];
-                    across += h * CubeGrid.Across[way];
-                    along += h * CubeGrid.Down[way];
+                    height += beside[way] * weights[way];
+                    river += rivers[way] * weights[way];
                 }
                 // Lakes reach as far as their part of what's mixed here. They stand at one level, whichever square sees them.
-                float lake = _from.Lake(cell), part = float.IsNaN(lake) ? 0f : weights[8];
-                for (int way = 0; way < CubeGrid.Ways; way++)
-                    if (_from.Next(cell, way) is var n && n >= 0 && _from.Lake(n) is var other && !float.IsNaN(other)) { part += weights[way]; lake = float.IsNaN(lake) ? other : Math.Max(lake, other); }
-                _stand[row * _size + i] = part > .2f ? lake : float.NaN;
+                float lake = float.NaN, part = 0f;
+                for (int way = 0; way < 9 && wet; way++)
+                    if (!float.IsNaN(lakes[way])) { part += weights[way]; lake = float.IsNaN(lake) ? lakes[way] : Math.Max(lake, lakes[way]); }
+                if (part > .2f)
+                {
+                    if (_stand == null)
+                        lock (_order)
+                            if (_stand == null)
+                            {
+                                var stand = new float[_rise.Length];
+                                Array.Fill(stand, float.NaN);
+                                _stand = stand;
+                            }
+                    _stand[row * _size + i] = lake;
+                }
                 // Its shores hold it in, and slope away from it.
                 shore[i] = part is > 0f and <= .2f ? lake - (1f - part / .2f) * .02f * (float)_from.Metres : float.MinValue;
-                float slope = MathF.Sqrt(across * across + along * along) / (6f * (float)_from.Metres);
                 _rise[row * _size + i] = height;
                 // Steep land is rugged; valley floors, plains by the sea, and the sea's bed are smoother.
                 float even = height > 0f ? Math.Clamp(height / 150f, .15f, 1f) : .25f;
@@ -346,8 +373,8 @@ public sealed partial class PatchGenerator
         }
 
         /// Whether a place is under one of the bigger land's lakes.
-        private bool Stands(int cell) => _rise[cell] < _stand[cell];
-        private float Surface(int cell) => _stand[cell] > _height[cell] ? _stand[cell] : _height[cell];
+        private bool Stands(int cell) => _stand != null && _rise[cell] < _stand[cell];
+        private float Surface(int cell) => _stand != null && _stand[cell] > _height[cell] ? _stand[cell] : _height[cell];
 
         /// How many points in from the edges the land is settled.
         private int Strip => Math.Clamp((int)(_from.Metres * 12 / _metres), 4, _size / 8);
@@ -444,64 +471,6 @@ public sealed partial class PatchGenerator
 
         // ── water ─────────────────────────────────────────────────────────────
 
-        /// As LandGenerator's: works inland from the sea, and from where water leaves, always from the lowest place reached so far.
-        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        public void Route()
-        {
-            int land = 0;
-            foreach (bool sea in _sea) if (!sea) land++;
-            if (_order.Length < land) _order = new int[land];
-            _land = 0;
-            var heap = new Heap(1 << 16);
-            // All that's asked of a neighbour, in one place, as looking them up is most of the work.
-            const byte Reached = 1, Settled = 2, Led = 4;
-            var state = new byte[_height.Length];
-            Array.Fill(_down, PlanetLand.Nowhere);
-            for (int cell = 0; cell < _height.Length; cell++)
-            {
-                if (_sea[cell]) { _level[cell] = 0f; state[cell] = Reached | Settled; continue; }
-                if (_led[cell] != PlanetLand.Nowhere) state[cell] = Led;
-                bool shore = false;
-                for (int way = 0; way < CubeGrid.Ways && !shore; way++) shore = Next(cell, way) is var n && n >= 0 && _sea[n];
-                if (!shore && !_outlet[cell]) continue;
-                _level[cell] = shore ? Math.Max(Surface(cell), .01f) : Surface(cell);
-                state[cell] |= Reached;
-                heap.Push(_level[cell], cell);
-            }
-            float rise = _metres * 2e-6f;
-            while (heap.Count > 0)
-            {
-                int cell = heap.Pop();
-                float level = _level[cell], steepest = 0f;
-                state[cell] |= Settled;
-                _order[_land++] = cell;
-                for (int way = 0; way < CubeGrid.Ways; way++)
-                {
-                    int next = Next(cell, way);
-                    if (next < 0) continue;
-                    byte its = state[next];
-                    if ((its & Settled) != 0)
-                    {
-                        uint chance = ((uint)cell * 8u + (uint)way) * 2654435761u;
-                        chance = (chance ^ chance >> 15) * 0x2c1b3c6du;
-                        float drop = (level - _level[next]) * ((way & 1) == 0 ? 1f : .7071f) * (.6f + (chance >> 24) * .0031f);
-                        if (drop > steepest && !(_outlet[cell] && !_sea[next])) (steepest, _down[cell]) = (drop, (byte)way);
-                    }
-                    else if ((its & Reached) == 0)
-                    {
-                        // Water on a river's course can only go on along it.
-                        if (its == Led && next + _offsets[_led[next]] != cell) continue;
-                        state[next] |= Reached;
-                        uint chance = (uint)next * 2654435761u;
-                        // Never so little that a float this high can't tell the difference.
-                        _level[next] = Math.Max(Surface(next), level + Math.Max(rise, level * 2.5e-7f) * (1f + (chance >> 24) * .02f) + 1e-5f);
-                        heap.Push(_level[next], next);
-                    }
-                }
-                if ((state[cell] & Led) != 0 && (state[cell + _offsets[_led[cell]]] & Settled) != 0) _down[cell] = _led[cell];
-            }
-        }
-
         private bool Lake(int cell) => !_sea[cell] && _level[cell] > _height[cell] + .4f;
 
         private float RunoffAt(int cell)
@@ -518,7 +487,7 @@ public sealed partial class PatchGenerator
         public void Collect()
         {
             float area = _metres * _metres / SecondsInYear;
-            for (int i = 0; i < _land; i++) _flow[_order[i]] = RunoffAt(_order[i]) * area;
+            Parallel.For(0, _size, Limit, row => { for (int cell = row * _size, end = cell + _size; cell < end; cell++) _flow[cell] = _sea[cell] ? 0f : RunoffAt(cell) * area; });
             foreach (var (cell, flow) in _in) _flow[cell] += flow;
             for (int i = _land - 1; i >= 0; i--)
             {
@@ -554,7 +523,7 @@ public sealed partial class PatchGenerator
                 if (Stands(cell))
                 {
                     _height[cell] = _rise[cell];
-                    _level[cell] = way == PlanetLand.Nowhere ? _stand[cell] : Math.Max(_stand[cell], _level[cell + _offsets[way]] + 1e-5f);
+                    _level[cell] = way == PlanetLand.Nowhere ? _stand![cell] : Math.Max(_stand![cell], _level[cell + _offsets[way]] + 1e-5f);
                     continue;
                 }
                 if (way == PlanetLand.Nowhere) { _level[cell] = _height[cell] = Math.Min(_height[cell], _rise[cell]); continue; }
@@ -579,8 +548,9 @@ public sealed partial class PatchGenerator
                 uint chance = (uint)cell * 2654435761u;
                 chance = (chance ^ chance >> 15) * 0x2c1b3c6du;
                 float limit = Steepest(cell, height) * _metres * (.55f + (chance >> 24) * .0035f);
+                bool inside = Inner(cell);
                 for (int w = 0; w < CubeGrid.Ways; w++)
-                    if (Next(cell, w) is var n && n >= 0 && _level[n] < height) height = Math.Min(height, _level[n] + limit * ((w & 1) == 0 ? 1f : 1.4142f));
+                    if ((inside ? cell + _offsets[w] : Next(cell, w)) is var n && n >= 0 && _level[n] is var its && its < height) height = Math.Min(height, its + limit * ((w & 1) == 0 ? 1f : 1.4142f));
                 _height[cell] = _level[cell] = Math.Max(height, below + 1e-4f);
             }
         }
@@ -680,17 +650,22 @@ public sealed partial class PatchGenerator
             }
             var seen = new bool[_height.Length];
             var lake = new Stack<int>();
-            for (int i = 0; i < _land; i++)
+            for (int start = 0; start < _height.Length && _stand != null; start++)
             {
-                int first = _order[i];
-                if (seen[first] || !Stands(first)) continue;
+                int first = start;
+                if (seen[first] || _sea[first] || !Stands(first)) continue;
                 seen[first] = true;
                 lake.Push(first);
                 while (lake.TryPop(out int cell))
                     for (int way = 0; way < CubeGrid.Ways; way++)
-                        if (Next(cell, way) is var n && n >= 0 && !seen[n] && Stands(n)) { seen[n] = true; lake.Push(n); }
-                // The first that water from outside reaches is where it runs out.
-                if (_level[first] > _stand[first] + .05f) any |= Cut(first, _stand[first], float.MaxValue);
+                        if (Next(cell, way) is var n && n >= 0 && !seen[n] && !_sea[n] && Stands(n))
+                        {
+                            seen[n] = true;
+                            lake.Push(n);
+                            if (Before(n, first)) first = n;
+                        }
+                // The lowest is where it runs out.
+                if (_level[first] > _stand![first] + .05f) any |= Cut(first, _stand[first], float.MaxValue);
             }
             return any;
         }
