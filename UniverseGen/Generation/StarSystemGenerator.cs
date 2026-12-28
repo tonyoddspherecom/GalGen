@@ -294,13 +294,17 @@ public sealed class StarSystemGenerator
             ? 278.5f * MathF.Pow(lum, 0.25f) / MathF.Sqrt(Math.Max(orbitAu, 0.001f))
             : 50f;
 
-    private static float ApplyGreenhouse(float T, AtmosphereType atm) => atm switch
+    private static float ApplyGreenhouse(float T, AtmosphereType atm) => T * Greenhouse(atm);
+    /// How warm a planet's orbit keeps something with no air of its own, such as its moons, or its own highest clouds.
+    internal static float WithoutGreenhouse(float T, AtmosphereType atm) => T / Greenhouse(atm);
+
+    private static float Greenhouse(AtmosphereType atm) => atm switch
     {
-        AtmosphereType.Thick     => T * 2.4f,
-        AtmosphereType.Toxic     => T * 1.7f,
-        AtmosphereType.Breathable=> T * 1.15f,
-        AtmosphereType.Thin      => T * 1.05f,
-        _                        => T * 0.95f,
+        AtmosphereType.Thick     => 2.4f,
+        AtmosphereType.Toxic     => 1.7f,
+        AtmosphereType.Breathable=> 1.15f,
+        AtmosphereType.Thin      => 1.05f,
+        _                        => 0.95f,
     };
 
     // ── atmosphere ────────────────────────────────────────────────────────────

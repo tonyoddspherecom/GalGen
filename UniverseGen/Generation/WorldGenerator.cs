@@ -7,24 +7,49 @@ using I = System.Runtime.Intrinsics.Vector256<int>;
 namespace UniverseGen.Generation;
 
 /// <summary>
-/// Makes the surface of a planet from what its system says about it: continents and mountain ranges where plates meet,
+/// Makes the surface of a planet or moon from what its system says about it: continents and mountain ranges where plates meet,
 /// craters where there's no air to wear them away, seas, ice and climate. Quickly, for flying past or round: there are
-/// no rivers, and nothing to land on.
+/// no rivers, and nothing to land on. Giants get their cloud tops: see <see cref="CloudGenerator"/>.
 ///
 /// A height is a function of a direction from the planet's centre and nothing else. What depends on the planet as a
 /// whole (its sea level, and where rain falls) is worked out first, coarsely.
 /// </summary>
 public sealed class WorldGenerator
 {
-    /// Whether a planet has any ground: gas giants, ice giants and asteroid belts don't.
-    public static bool HasSurface(StarSystemBody planet) => planet.Type is not (BodyType.GasGiant or BodyType.IceGiant or BodyType.AsteroidBelt);
+    /// Whether there's anything to make: an asteroid belt has no surface.
+    public static bool HasSurface(StarSystemBody planet) => planet.Type != BodyType.AsteroidBelt;
 
-    /// <summary>A planet's surface, or null if it hasn't one.</summary>
+    /// A moon smaller than this isn't heavy enough to have pulled itself round, so it has no surface to put on a globe.
+    public const float SmallestRoundMoonKm = 200f;
+    public static bool HasSurface(Moon moon) => moon.RadiusKm >= SmallestRoundMoonKm;
+
+    /// <summary>A planet's surface, or a giant's cloud tops; or null for a belt.</summary>
     /// <param name="size">Samples along each side of the cube's six faces.</param>
     public PlanetSurface? Generate(StarSystemBody planet, int size)
     {
         if (size < 2) throw new ArgumentOutOfRangeException(nameof(size));
-        return HasSurface(planet) ? new World(planet).Surface(size) : null;
+        return planet.Type switch
+        {
+            BodyType.AsteroidBelt => null,
+            BodyType.GasGiant or BodyType.IceGiant => new CloudGenerator(planet, Seed(planet)).Surface(size),
+            _ => new World(planet).Surface(size),
+        };
+    }
+
+    /// <summary>A moon's surface, or null if it's too small to be round.</summary>
+    public PlanetSurface? Generate(StarSystemBody planet, Moon moon, int size) => HasSurface(moon) ? Generate(AsPlanet(planet, moon), size) : null;
+
+    /// A moon as if it were a planet in its own right, which is all its surface depends on.
+    private static StarSystemBody AsPlanet(StarSystemBody planet, Moon moon)
+    {
+        float radius = moon.RadiusKm / 6371f, warmth = StarSystemGenerator.WithoutGreenhouse(planet.TemperatureK, planet.Atmosphere);
+        // The nearest moons of a gas giant are kneaded by its pull until they melt, as Io is. Big cold ones are half ice.
+        BodyType type = moon.Type == MoonType.Rocky && planet.Type == BodyType.GasGiant && moon.OrbitParentRadii < 9f ? BodyType.Lava
+            : moon.Type == MoonType.Icy || moon.Type == MoonType.Large && warmth < 190f ? BodyType.Frozen : BodyType.Airless;
+        float density = type == BodyType.Frozen ? .34f : .6f, mass = radius * radius * radius * density;     // the Earth's is 1
+        return new StarSystemBody(moon.Name, type, AtmosphereType.None,
+            type switch { BodyType.Lava => SurfaceType.Volcanic, BodyType.Frozen => SurfaceType.Icy, _ => SurfaceType.Cratered },
+            planet.OrbitAu, mass, radius, warmth * .95f, radius * density, 0, false, planet.InHabitableZone);
     }
 
     /// One planet, with what's worked out for the whole of it.
@@ -77,7 +102,7 @@ public sealed class WorldGenerator
             _air = planet.Atmosphere != AtmosphereType.None;
             _plants = planet.Atmosphere == AtmosphereType.Breathable;
             // Mountains stand higher where gravity is weaker, though not without end on a small world.
-            _relief = Math.Min(Math.Clamp(8500f / Math.Max(planet.GravitySurface, .05f), 3000f, 24000f), _radiusKm * 12f);
+            _relief = Math.Min(Math.Clamp(8500f / Math.Max(planet.GravitySurface, .05f), 3000f, 24000f), _radiusKm * 7f);
 
             float rock = Roll(), sea = Roll();
             _rock = planet.Type switch
@@ -304,19 +329,17 @@ public sealed class WorldGenerator
 
         // ── the planet as a whole ─────────────────────────────────────────────
 
-        private static float Finest(int size) => (size - 1) / MathF.PI;
-
         /// One thing about the land, over the coarse globe.
         private float[] Globe(Func<Shape, V> of)
         {
             var values = new float[6 * Coarse * Coarse];
-            var row = new Row(Coarse);
+            var row = new SphereRow(Coarse);
             for (int face = 0; face < 6; face++)
                 for (int j = 0; j < Coarse; j++)
                 {
                     row.Place(face, j);
                     for (int i = 0; i < Coarse; i += 8)
-                        of(At(row.X[i / 8], row.Y[i / 8], row.Z[i / 8], Finest(Coarse))).CopyTo(values, (face * Coarse + j) * Coarse + i);
+                        of(At(row.X[i / 8], row.Y[i / 8], row.Z[i / 8], SphereRow.Finest(Coarse))).CopyTo(values, (face * Coarse + j) * Coarse + i);
                 }
             return values;
         }
@@ -378,35 +401,13 @@ public sealed class WorldGenerator
 
         // ── the surface ───────────────────────────────────────────────────────
 
-        /// Where the samples of one row are, eight to a vector.
-        private sealed class Row(int size)
-        {
-            private readonly float[] _x = new float[size + 7], _y = new float[size + 7], _z = new float[size + 7];
-            public V[] X { get; } = new V[(size + 7) / 8];
-            public V[] Y { get; } = new V[(size + 7) / 8];
-            public V[] Z { get; } = new V[(size + 7) / 8];
-
-            public void Place(int face, int row)
-            {
-                float b = 2f * row / (size - 1) - 1f;
-                for (int i = 0; i < X.Length * 8; i++)
-                    (_x[i], _y[i], _z[i]) = PlanetSurface.OnCube(face, 2f * Math.Min(i, size - 1) / (size - 1) - 1f, b);
-                for (int i = 0; i < X.Length; i++)
-                {
-                    V x = Vector256.Create(_x, i * 8), y = Vector256.Create(_y, i * 8), z = Vector256.Create(_z, i * 8);
-                    V length = Vector256.Sqrt(x * x + y * y + z * z);
-                    (X[i], Y[i], Z[i]) = (x / length, y / length, z / length);
-                }
-            }
-        }
-
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
         public PlanetSurface Surface(int size)
         {
             var heights = new short[6 * size * size];
             var ground = new GroundType[heights.Length];
-            var row = new Row(size);
-            float finest = Finest(size);
+            var row = new SphereRow(size);
+            float finest = SphereRow.Finest(size);
             Span<float> height = stackalloc float[8], mountain = stackalloc float[8], edge = stackalloc float[8];
             Span<float> patch = stackalloc float[8], wide = stackalloc float[8], north = stackalloc float[8];
             double sea = 0, all = 0;
@@ -478,21 +479,21 @@ public sealed class WorldGenerator
             if (_sea == SeaType.Water && rain > .07f) return GroundType.Soil;
             return mottled > .05f ? GroundType.Sand : mottled < -.25f ? GroundType.Rock : GroundType.Dust;
         }
-
-        // ── chance ────────────────────────────────────────────────────────────
-
-        private static ulong Next(ref ulong s)
-        {
-            s += 0x9e3779b97f4a7c15UL;
-            ulong x = s;
-            x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9UL;
-            x = (x ^ (x >> 27)) * 0x94d049bb133111ebUL;
-            return x ^ (x >> 31);
-        }
-
-        /// From the planet's orbit and mass, as its moons are, but not in step with them.
-        private static ulong Seed(StarSystemBody planet) =>
-            (uint)BitConverter.SingleToInt32Bits(planet.OrbitAu) * 0x9e3779b97f4a7c15UL
-            ^ (uint)BitConverter.SingleToInt32Bits(planet.MassEarth) * 0x517cc1b727220a95UL ^ 0x5ca1ab1e0ddba11UL;
     }
+
+    // ── chance ────────────────────────────────────────────────────────────
+
+    internal static ulong Next(ref ulong s)
+    {
+        s += 0x9e3779b97f4a7c15UL;
+        ulong x = s;
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9UL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebUL;
+        return x ^ (x >> 31);
+    }
+
+    /// From the planet's orbit and mass, as its moons are, but not in step with them.
+    private static ulong Seed(StarSystemBody planet) =>
+        (uint)BitConverter.SingleToInt32Bits(planet.OrbitAu) * 0x9e3779b97f4a7c15UL
+        ^ (uint)BitConverter.SingleToInt32Bits(planet.MassEarth) * 0x517cc1b727220a95UL ^ 0x5ca1ab1e0ddba11UL;
 }

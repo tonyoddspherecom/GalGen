@@ -13,6 +13,17 @@ public enum GroundType : byte
     Ice,        // on land, a sheet of it; below sea level, a frozen sea
     Water,      // sea: the height there is the sea bed's
     Lava,       // molten: below sea level it's a sea, as water is
+
+    // The cloud tops of giants, which have no ground.
+    AmmoniaCloud,   // pale: the upper clouds of a cold gas giant
+    SulphideCloud,  // brown: what shows between them
+    WaterCloud,     // white, on a giant about as warm as the Earth
+    MethaneCloud,   // white, on a cold ice giant
+    MineralCloud,   // fine rock and iron, on a giant close to its star
+    HotGas,         // glowing dull red between those
+    Haze,           // thin and pale, on a giant too warm for clouds of water and too cold for clouds of rock
+    ClearGas,       // no cloud, and a long way down: blue, as the sky is
+    StormCloud,     // a great storm, stained red by sunlight
 }
 
 /// <summary>What a planet's seas are of.</summary>
@@ -27,10 +38,11 @@ public enum RockType : byte
     Carbon,     // nearly black
     Sulphur,    // yellows, like Io
     Tholins,    // red-brown tar on ice, like Pluto
+    None,       // a giant, which has none to see
 }
 
 /// <summary>
-/// The surface of a whole planet: heights and what the ground is, on the six faces of a cube put round it.
+/// The surface of a whole planet or moon: heights and what the ground is, or a giant's cloud tops, on the six faces of a cube put round it.
 ///
 /// Each face is a square of <see cref="Size"/> by <see cref="Size"/> samples, in the order +X, -X, +Y, -Y, +Z, -Z,
 /// with +Y the north pole. <see cref="Direction"/> gives the way from the planet's centre to a sample. The outer
@@ -48,7 +60,8 @@ public sealed class PlanetSurface
     public RockType Rock { get; }
     /// How much of the planet its seas cover, frozen or not, from 0 to 1.
     public float SeaCover { get; }
-    /// Metres above sea level, or above the middle height of a planet with no sea. Face by face, row by row.
+    /// Metres above sea level; or above the middle height of a planet with no sea; or on a giant, above where its upper
+    /// clouds give way to what's under them. Face by face, row by row.
     public short[] Heights { get; }
     /// What the ground is, in the same order.
     public GroundType[] Ground { get; }
