@@ -21,6 +21,7 @@ public sealed partial class PatchGenerator
             int land = Fill();
             Parallel.For(0, _size, Limit, Point);
             if (land < _land) for (int cell = 0; cell < _level.Length; cell++) if (float.IsPositiveInfinity(_level[cell])) _level[cell] = Surface(cell);
+            Parallel.For(0, _size - 1, Limit, Join);
             Sort();
         }
 
@@ -218,6 +219,34 @@ public sealed partial class PatchGenerator
             }
             if (_led[cell] is var led && led != PlanetLand.Nowhere && !float.IsPositiveInfinity(level) && cell + _offsets[led] is var to && (_sea[to] || Before(to, cell))) _down[cell] = led;
             _state[cell] = lower;
+        }
+
+        /// Has streams join that would cross. One can run aslant between two points and another aslant the other way between them, and each would carry
+        /// on by itself. The one that's going to the higher point goes to the lower one with the other. Each way aslant is in just one square of four points,
+        /// so it makes no difference which of them comes first.
+        private void Join(int row)
+        {
+            for (int cell = row * _size, end = cell + _size - 1; cell < end; cell++)
+            {
+                int right = cell + 1, below = cell + _size, across = below + 1;
+                bool falls = _down[cell] == 1, climbs = !falls && _down[across] == 5;
+                if (!falls && !climbs) continue;
+                bool left = _down[right] == 3;
+                if (!left && _down[below] != 7) continue;
+                var (one, to) = falls ? (cell, across) : (across, cell);
+                var (two, other) = left ? (right, below) : (below, right);
+                // Rivers keep to their courses, and nothing runs uphill.
+                bool oneCan = _led[one] == PlanetLand.Nowhere && _level[other] < _level[one], twoCan = _led[two] == PlanetLand.Nowhere && _level[to] < _level[two];
+                if (twoCan && (!oneCan || !Before(other, to))) _down[two] = Toward(two, to);
+                else if (oneCan) _down[one] = Toward(one, other);
+            }
+        }
+
+        private byte Toward(int cell, int next)
+        {
+            byte way = 0;
+            while (_offsets[way] != next - cell) way++;
+            return way;
         }
 
         /// Puts the points in order. It follows on from each point to those beside it as soon as nothing lower is left there, so it seldom goes far across memory.

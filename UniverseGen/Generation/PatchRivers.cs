@@ -54,7 +54,10 @@ public sealed partial class PatchGenerator
         private float Least => Math.Max(.05f, (float)(_from.Metres * _from.Metres * 10 / SecondsInYear));
 
         /// Metres from one bend of a river to the next but one, which goes with its width.
-        private static float Bend(float flow) => 11f * Width(flow);
+        private float Bend(float flow) => 11f * Winding(flow);
+
+        /// The width that a river's bends go by: its own, but at the finest step the narrowest streams bend as ones wide enough to show do, or their banks would be jagged.
+        private float Winding(float flow) => _finest < 2.5 ? Math.Max(Width(flow), 2f * (float)_finest) : Width(flow);
 
         /// How far bends of a length are this square's to add, from 0 to 1. Longer ones are in the bigger land already, and shorter ones wouldn't show.
         private float Ours(float bend)
@@ -241,7 +244,7 @@ public sealed partial class PatchGenerator
             // Where a river's bends move it from its even course: only sideways, or it would double back on itself.
             (double Column, double Row) Shift(double column, double row, int cell)
             {
-                float width = Width(Math.Max(_from.Flow(cell), least)), much = Ours(width * 11f) * Gentle(cell);
+                float width = Winding(Math.Max(_from.Flow(cell), least)), much = Ours(width * 11f) * Gentle(cell);
                 if (much <= 0f || !Runs(cell)) return (0, 0);
                 float far = SpotOf(column, row, width * 4.5f, _world.Seed + 1301) * width * 7.5f * much;
                 var right = Right(cell);
@@ -381,10 +384,9 @@ public sealed partial class PatchGenerator
                 int c = (int)MathF.Round(reach.Column), r = (int)MathF.Round(reach.Row), toC = (int)MathF.Round(reach.ToColumn), toR = (int)MathF.Round(reach.ToRow);
                 while (c != toC || r != toR)
                 {
-                    int dc = Math.Abs(toC - c), dr = Math.Abs(toR - r), sc = Math.Sign(toC - c), sr = Math.Sign(toR - r);
-                    // Straight along the longer way, and aslant for the rest.
-                    if (dc > dr && dr * 2 < dc) sr = 0;
-                    if (dr > dc && dc * 2 < dr) sc = 0;
+                    // Never aslant: other water could slip across between the two points.
+                    bool along = Math.Abs(toC - c) >= Math.Abs(toR - r);
+                    int sc = along ? Math.Sign(toC - c) : 0, sr = along ? 0 : Math.Sign(toR - r);
                     bool from = (uint)c < (uint)_size && (uint)r < (uint)_size, to = (uint)(c + sc) < (uint)_size && (uint)(r + sr) < (uint)_size;
                     int cell = r * _size + c, next = (r + sr) * _size + c + sc;
                     byte way = 0;

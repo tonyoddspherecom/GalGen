@@ -230,6 +230,30 @@ public sealed class LandGenerator
                     }
                 }
             }
+            for (int i = 0; i < _land; i++) Join(_order[i]);
+        }
+
+        /// Has a river that would cross another join it instead. One can run aslant between two cells and another aslant the other way between them, and each
+        /// would carry on by itself. The one that's going to the higher cell goes to the lower one with the other.
+        private void Join(int one)
+        {
+            int way = _down[one];
+            if ((way & 1) == 0) return;
+            int to = _grid.Next(one, way), before = _grid.Next(one, way - 1), after = _grid.Next(one, way + 1 & 7);
+            foreach (var (two, other) in ((int, int)[])[(before, after), (after, before)])
+            {
+                if (two == None || other == None || _sea[two] || _grid.Next(two, _down[two]) != other) continue;
+                if (_level[to] <= _level[other] && _level[to] < _level[two]) _down[two] = Toward(two, to);
+                else if (_level[other] < _level[one]) _down[one] = Toward(one, other);
+                return;
+            }
+        }
+
+        private byte Toward(int cell, int next)
+        {
+            byte way = 0;
+            while (_grid.Next(cell, way) != next) way++;
+            return way;
         }
 
         /// Whether a cell has a lake on it.
