@@ -27,6 +27,11 @@ public sealed class LandPatch
     public bool[] Sea { get; }
     /// The land before river beds were cut in it, which is what a smaller patch starts from: it cuts its own.
     internal float[] Uncut { get; }
+    /// On a dry world, the land as it was before it dried up, which is what a smaller patch starts from; or null.
+    internal LandPatch? Past { get; init; }
+    /// How much sand has blown there, from 0 to 255, for a dry world's past; or null.
+    internal byte[]? Sand { get; init; }
+    internal PatchFrame Frame => _frame;
     private readonly PatchFrame _frame;
 
     internal LandPatch(PatchFrame frame, float[] heights, float[] cover, byte[] flow, byte[] downstream, GroundType[] ground, bool[] sea, float[] uncut)
@@ -59,6 +64,8 @@ internal interface ILand
     bool Sea(int cell);
     float Flow(int cell);
     GroundType Ground(int cell);
+    /// How much sand has blown there, from 0 to 1.
+    float Sand(int cell);
 }
 
 /// <summary>Where the points of a patch are. Places are in columns and rows of it, with fractions, and can be some way outside it, even past the edge of the face.</summary>

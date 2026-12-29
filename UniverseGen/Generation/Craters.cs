@@ -1,6 +1,7 @@
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
+using UniverseGen.Models;
 using V = System.Runtime.Intrinsics.Vector256<float>;
 
 namespace UniverseGen.Generation;
@@ -29,13 +30,22 @@ internal sealed class Craters
     private readonly double _radius;            // the planet's, in metres
     private readonly float _amount, _relief, _simple;
     private readonly int _seed;
+    private readonly bool _air;
+    private readonly float _share = 1f;         // only those newer than this, from 0 to 1
+    private readonly double _least;             // the smallest there are, as a radius in metres
 
     public Craters(WorldGenerator.World world)
     {
         (_radius, _amount, _relief, _seed) = (world.RadiusKm * 1000.0, world.Cratering, world.Relief, world.Seed);
         // Bowls up to this many metres across, and flat floors with a peak in the middle well beyond it. Weaker pull lets bigger bowls stand.
         _simple = 2500f / Math.Clamp(world.Gravity, .02f, 3f);
+        _air = world.Air != AtmosphereType.None;
+        // Air stops small ones before they land, and wind and dust wear away those that do. Thick air lets only great ones through.
+        _least = world.Air switch { AtmosphereType.None => 0, AtmosphereType.Thin => 60, _ => 1200 };
     }
+
+    /// <param name="share">How much of them there are: only the newest. 0 is none.</param>
+    public Craters(WorldGenerator.World world, float share) : this(world) => (_share, _amount) = (share, share > 0f ? _amount : 0f);
 
     /// What craters have left on the ground at a point.
     public const byte Plain = 0, Pale = 1, Bare = 2, Boulder = 3;
@@ -103,11 +113,11 @@ internal sealed class Craters
         Array.Clear(tile.On);
         tile.Pits.Clear();
         if (_amount <= 0f) return;
-        double smallest = metres * 2.2, cell = Biggest * _radius;
+        double smallest = Math.Max(metres * 2.2, _least), cell = Biggest * _radius;
         for (int size = 0; cell * Ball > smallest; size++, cell *= Smaller)
         {
             int before = tile.Pits.Count;
-            Find(tile, cell, _seed + 61 + size * 104729, (size == 0 ? .35f : .75f) * _amount, Reach * Ball * cell, smallest);
+            Find(tile, cell, _seed + 61 + size * 104729, (size == 0 ? .35f : .75f) * _amount, _share, Reach * Ball * cell, smallest);
             for (int i = before; i < tile.Pits.Count; i++)
             {
                 Pit pit = tile.Pits[i];
@@ -117,7 +127,7 @@ internal sealed class Craters
         }
         for (int i = 0; i < tile.Pits.Count; i++)
             if (tile.Pits[i] is var pit && pit.At.Length() < tile.Far + pit.Radius * Reach * 1.2f) Shape(tile, pit);
-        if (!ground) return;
+        if (!ground || _air) return;
         Streaks(tile, metres);
         if (metres < 3) Boulders(tile, metres);
     }
@@ -141,7 +151,7 @@ internal sealed class Craters
 
     /// Finds the craters of one size that could matter to a tile.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void Find(Tile tile, double cell, int seed, float chance, double reach, double smallest)
+    private void Find(Tile tile, double cell, int seed, float chance, float share, double reach, double smallest)
     {
         // Further out than they reach, as they can bury smaller ones that do.
         double far = tile.Far + reach * 1.65, ball = Ball * cell, off = (Ball + .45) * cell;
@@ -162,7 +172,7 @@ internal sealed class Craters
                     if (m > most || m < least) continue;
                     uint h = (uint)SphereNoise.Hash(Vector256.Create(x), Vector256.Create(y), Vector256.Create(z), seed)[0];
                     float age = (h >> 24) * (1f / 256f);
-                    if (age >= chance) continue;
+                    if (age >= chance * share) continue;
                     double cx = (x + .25 + (h & 255) * (.5 / 256)) * cell, cy = (y + .25 + (h >> 8 & 255) * (.5 / 256)) * cell, cz = (z + .25 + (h >> 16 & 255) * (.5 / 256)) * cell;
                     double away = Math.Sqrt(cx * cx + cy * cy + cz * cz), above = away - _radius, circle = ball * ball - above * above;
                     if (circle < smallest * smallest) continue;
@@ -175,7 +185,10 @@ internal sealed class Craters
                     float small = Math.Clamp(1f - MathF.Log10(across / 60f) / 2.2f, 0f, 1f), since = 1f - age;
                     float strength = .25f + .75f * since * MathF.Sqrt(since);
                     strength += (since * since * .92f + .05f - strength) * small;
-                    tile.Pits.Add(new Pit(at, (float)radius, depth * strength, Math.Min(age * (.55f + .6f * small), 1f), age, Mix(h)));
+                    float worn = Math.Min(age * (.55f + .6f * small), 1f);
+                    // Wind rounds off the rims and half fills them with dust.
+                    if (_air) (worn, strength) = (.35f + .65f * Math.Min(worn + .4f * small, 1f), strength * (.8f - .3f * small));
+                    tile.Pits.Add(new Pit(at, (float)radius, depth * strength, worn, age, Mix(h)));
                 }
             }
     }
@@ -347,7 +360,7 @@ internal sealed class Craters
         double cell = 15;
         for (int size = 0; cell * Ball > metres * 1.3; size++, cell *= Smaller)
         {
-            Find(tile, cell, _seed + 67 + size * 104729, 1f, Ball * cell, metres * 1.1);
+            Find(tile, cell, _seed + 67 + size * 104729, 1f, 1f, Ball * cell, metres * 1.1);
             for (int i = pits; i < tile.Pits.Count; i++)
             {
                 Pit stone = tile.Pits[i];

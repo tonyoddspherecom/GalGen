@@ -76,6 +76,8 @@ public sealed class WorldGenerator
         private readonly float _shore;          // where continents start, in terms of crust
         private readonly float _level;          // sea level, in metres
         private readonly float[] _rain;         // over the coarse globe
+        private readonly bool _past;
+        private readonly float _temperature;    // in kelvin
 
         private readonly record struct Vec(float X, float Y, float Z)
         {
@@ -91,9 +93,13 @@ public sealed class WorldGenerator
         /// A place's height, and what of it matters to what the ground is.
         private readonly record struct Shape(V Height, V Mountain, V Edge, V Crust);
 
-        public World(StarSystemBody planet)
+        /// The share of a dry world's craters that are from before its rivers ran dry: the oldest.
+        internal const float OldCraters = .5f;
+
+        /// <param name="past">A world with air but no seas, as it was long ago when it had some: the same land, but warmer, with water in the lowest of it.</param>
+        public World(StarSystemBody planet, bool past = false)
         {
-            _planet = planet;
+            (_planet, _past, _temperature) = (planet, past, planet.TemperatureK);
             ulong rng = WorldGenerator.Seed(planet);
             float Roll() => (Next(ref rng) >> 40) / (float)(1 << 24);
             float Between(float low, float high) => low + (high - low) * Roll();
@@ -190,6 +196,14 @@ public sealed class WorldGenerator
             float[] heights = Globe(s => s.Height);
             _level = Percentile(heights, _sea != SeaType.None ? _seaShare : .5f);
             for (int i = 0; i < heights.Length; i++) heights[i] -= _level;
+            if (past)
+            {
+                for (int i = 0; i < heights.Length; i++) heights[i] += _level;
+                (_sea, _seaShare, _poles) = (SeaType.Water, Between(.25f, .45f), 50f);
+                _level = Percentile(heights, _seaShare);
+                for (int i = 0; i < heights.Length; i++) heights[i] -= _level;
+                _temperature = 291f;
+            }
             _rain = Rain(heights);
         }
 
@@ -293,6 +307,8 @@ public sealed class WorldGenerator
                     V cx = fx + Vector256.Create((float)(corner & 1)), cy = fy + Vector256.Create((float)(corner >> 1 & 1)), cz = fz + Vector256.Create((float)(corner >> 2));
                     I h = SphereNoise.Hash(Vector256.ConvertToInt32(cx), Vector256.ConvertToInt32(cy), Vector256.ConvertToInt32(cz), seed + octave * 104729);
                     V age = Bits(h, 24), here = Vector256.LessThan(age, Vector256.Create(chance));
+                    // The rest came after.
+                    if (_past && !cones) here &= Vector256.GreaterThanOrEqual(age, Vector256.Create(chance * (1f - OldCraters)));
                     cx = (cx + quarter + Bits(h, 0) * .5f) * cell;
                     cy = (cy + quarter + Bits(h, 8) * .5f) * cell;
                     cz = (cz + quarter + Bits(h, 16) * .5f) * cell;
@@ -446,7 +462,7 @@ public sealed class WorldGenerator
         /// How warm a place is in kelvin: colder towards the poles, and up mountains if there's air. `north` is from -1 at the south pole to 1.
         internal float Heat(float north, float height)
         {
-            float heat = _planet.TemperatureK + _poles * (.33f - north * north);
+            float heat = _temperature + _poles * (.33f - north * north);
             return _air ? heat - 6.5f * _planet.GravitySurface * Math.Max(height, 0f) / 1000f : heat;
         }
 
@@ -460,7 +476,12 @@ public sealed class WorldGenerator
         internal float RadiusKm => _radiusKm;
         internal float Gravity => _planet.GravitySurface;
         internal int Seed => _seed;
-        /// How thick with craters it is, from 0 to 1.
+        /// Sea level in the same metres for a world and for its past, which have different ones.
+        internal float Level => _level;
+        /// Whether it's a dry world as it was long ago.
+        internal bool Past => _past;
+        internal AtmosphereType Air => _planet.Atmosphere;
+                /// How thick with craters it is, from 0 to 1.
         internal float Cratering => _craters;
         /// The height of a high mountain, in metres.
         internal float Relief => _relief;
@@ -480,6 +501,21 @@ public sealed class WorldGenerator
                 s.Mountain.CopyTo(mountain);
                 s.Edge.CopyTo(edge);
                 for (int k = 0; k < 8; k++) (mountains[at + k], edges[at + k]) = ((byte)Math.Clamp(mountain[k] * 128f, 0f, 255f), (byte)Math.Clamp(edge[k] * 128f, 0f, 255f));
+            }
+        }
+
+        /// What the ground of a world without seas is at eight places in directions from its centre, away from mountains; and how much sand has blown there, from 0 to 1.
+        internal void Loose(V x, V y, V z, float finest, ReadOnlySpan<float> heights, Span<GroundType> ground, Span<float> sand)
+        {
+            Span<float> patch = stackalloc float[8], wide = stackalloc float[8], north = stackalloc float[8];
+            SphereNoise.Rolling(x, y, z, 7f, finest, _seed + 81, .6f).CopyTo(patch);
+            SphereNoise.Rolling(x, y, z, 1.8f, Math.Min(finest, 60f), _seed + 82).CopyTo(wide);
+            y.CopyTo(north);
+            for (int k = 0; k < 8; k++)
+            {
+                ground[k] = Ground(heights[k], 0f, 0f, patch[k], wide[k], north[k], 0f);
+                // It has blown off the bare plains and lies deepest well inside the sandy ones.
+                sand[k] = ground[k] is GroundType.Snow or GroundType.Ice ? 0f : Math.Clamp((wide[k] + .4f * patch[k] - .02f) * 5f, 0f, 1f);
             }
         }
 

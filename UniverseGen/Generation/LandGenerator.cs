@@ -31,9 +31,11 @@ public sealed class LandGenerator
         if (size < 64 || !int.IsPow2(size)) throw new ArgumentOutOfRangeException(nameof(size), "Must be a power of two, and at least 64.");
         ArgumentOutOfRangeException.ThrowIfLessThan(passes, 1);
         ArgumentOutOfRangeException.ThrowIfLessThan(threads, 1);
-        if (!HasRivers(planet)) return null;
+        return HasRivers(planet) ? Make(new WorldGenerator.World(planet), size, passes, threads, progress, cancellationToken) : null;
+    }
 
-        var world = new WorldGenerator.World(planet);
+    internal static PlanetLand Make(WorldGenerator.World world, int size, int passes, int threads, IProgress<float>? progress, CancellationToken cancellationToken)
+    {
         // Each size is four times the work of the one before.
         double done = 0, total = 0;
         for (int s = size; s >= 64; s /= 2) total += (double)s * s * (passes + 3);

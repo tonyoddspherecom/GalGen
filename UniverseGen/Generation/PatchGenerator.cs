@@ -17,7 +17,7 @@ public sealed partial class PatchGenerator
     /// <param name="planet">The planet that <paramref name="from"/> is of.</param>
     /// <param name="progress">Told how much is done, from 0 to 1.</param>
     public LandPatch Generate(StarSystemBody planet, PlanetLand from, LandSquare square, int passes = 4, int threads = 1, IProgress<float>? progress = null, CancellationToken cancellationToken = default) =>
-        Make(planet, from, from.RadiusKm, square, passes, threads, progress, cancellationToken);
+        Make(new WorldGenerator.World(planet), from, from.RadiusKm, square, passes, threads, progress, cancellationToken);
 
     /// <summary>Makes a square from bigger ones. Squares meet: land and rivers carry on from each to the next, whichever bigger ones they're in.</summary>
     /// <param name="planet">The planet that <paramref name="from"/> are of.</param>
@@ -27,7 +27,7 @@ public sealed partial class PatchGenerator
         if (from.Count == 0) throw new ArgumentException("There must be land to start from.", nameof(from));
         LandPatch like = from.First();
         Check(square, like.Metres, like.RadiusKm);
-        return Make(planet, new LandMosaic(square, from), like.RadiusKm, square, passes, threads, progress, cancellationToken);
+        return Make(new WorldGenerator.World(planet), new LandMosaic(square, from), like.RadiusKm, square, passes, threads, progress, cancellationToken);
     }
 
     internal static void Check(LandSquare square, double metres, float radiusKm)
@@ -37,7 +37,7 @@ public sealed partial class PatchGenerator
         if (square.Metres(radiusKm) >= metres * .99) throw new ArgumentOutOfRangeException(nameof(square), "Must be finer than the land it's made from.");
     }
 
-    private static LandPatch Make(StarSystemBody planet, ILand from, float radiusKm, LandSquare square, int passes, int threads, IProgress<float>? progress, CancellationToken cancellationToken)
+    internal static LandPatch Make(WorldGenerator.World world, ILand from, float radiusKm, LandSquare square, int passes, int threads, IProgress<float>? progress, CancellationToken cancellationToken)
     {
         Check(square, from.Metres, radiusKm);
         int size = square.Size;
@@ -45,7 +45,6 @@ public sealed partial class PatchGenerator
         ArgumentOutOfRangeException.ThrowIfLessThan(threads, 1);
         var frame = new PatchFrame(square, radiusKm);
         double metres = frame.Metres;
-        var world = new WorldGenerator.World(planet);
         // Each size is four times the work of the one before. One is about what it takes to find the way water runs.
         double done = 0, total = 0;
         for (int s = size; s >= 128; s /= 2) total += (double)s * s * (1.5 + passes * 1.75);
@@ -893,7 +892,8 @@ public sealed partial class PatchGenerator
                     float l = _height[column > 0 ? cell - 1 : cell], r = _height[column < _size - 1 ? cell + 1 : cell], u = _height[row > 0 ? cell - _size : cell], d = _height[row < _size - 1 ? cell + _size : cell];
                     float steep = MathF.Sqrt((r - l) * (r - l) + (d - u) * (d - u)) / (2f * _metres);
                     if (kind == GroundType.Water) kind = GroundType.Soil;
-                    else if (kind == GroundType.Ice) kind = GroundType.Snow;
+                    // On a dry world's past it's the frost that's there now.
+                    else if (kind == GroundType.Ice && !_world.Past) kind = GroundType.Snow;
                     if (wet == Boulder || steep > .95f) kind = GroundType.Rock;
                     else if (wet == Sand) kind = GroundType.Sand;
                     else if (_height[cell] < 2.5f && _metres < 100f && kind != GroundType.Snow) kind = GroundType.Sand;       // a beach

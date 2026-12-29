@@ -29,6 +29,11 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     /// What's on top.
     public GroundType[] Ground { get; } = ground;
 
+    /// On a dry world, the land as it was before it dried up, which is what squares are made from; or null.
+    internal PlanetLand? Past { get; init; }
+    /// How much sand has blown there, from 0 to 255, for a dry world's past; or null.
+    internal byte[]? Sand { get; init; }
+
     internal bool InSea(int cell) => Sea != SeaType.None && Downstream[cell] == Nowhere;
 
     double ILand.Metres => RadiusKm * 1000.0 * Math.Sqrt(4 * Math.PI / Grid.Count);
@@ -43,6 +48,7 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     float ILand.Flow(int cell) => ByteToFlow(Flow[cell]);
     int ILand.Onward(int cell) => Downstream[cell] == Nowhere ? -1 : Grid.Next(cell, Downstream[cell]);
     GroundType ILand.Ground(int cell) => Ground[cell];
+    float ILand.Sand(int cell) => Sand == null ? 0f : Sand[cell] / 255f;
 
     /// <summary>Cubic metres a second, in steps of about a tenth, from .01 to a hundred times the Amazon.</summary>
     public static byte FlowToByte(float flow) => flow < .01f ? (byte)0 : (byte)Math.Min(1 + (int)(MathF.Log2(flow * 100f) * 7f), 255);

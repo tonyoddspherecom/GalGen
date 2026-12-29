@@ -28,6 +28,11 @@ public sealed class AirlessGenerator
         if (size < 64 || !int.IsPow2(size)) throw new ArgumentOutOfRangeException(nameof(size), "Must be a power of two, and at least 64.");
         Check(planet, threads);
         var world = new WorldGenerator.World(planet);
+        return Make(world, new Craters(world), size, threads, progress, cancellationToken);
+    }
+
+    internal static PlanetLand Make(WorldGenerator.World world, Craters craters, int size, int threads, IProgress<float>? progress, CancellationToken cancellationToken)
+    {
         var grid = new CubeGrid(size);
         double metres = world.RadiusKm * 1000.0 * Math.Sqrt(4 * Math.PI / grid.Count);
         var land = new float[grid.Count];
@@ -35,7 +40,6 @@ public sealed class AirlessGenerator
         var limit = new ParallelOptions { MaxDegreeOfParallelism = threads, CancellationToken = cancellationToken };
         Parallel.For(0, PlanetSurface.Faces * size, limit, row => world.RowUnderCraters(grid, row, land, mountains, edges));
         progress?.Report(.3f);
-        var craters = new Craters(world);
         int across = size / Craters.Side, done = 0, tiles = PlanetSurface.Faces * across * across;
         Parallel.For(0, tiles, limit, () => new Craters.Tile(), (number, _, tile) =>
         {
@@ -83,7 +87,7 @@ public sealed class AirlessGenerator
     }
 
     /// No water runs anywhere.
-    private static byte[] Nowhere(int count)
+    internal static byte[] Nowhere(int count)
     {
         var ways = new byte[count];
         Array.Fill(ways, PlanetLand.Nowhere);
@@ -99,10 +103,15 @@ public sealed class AirlessGenerator
     private static LandPatch Make(StarSystemBody planet, ILand from, float radiusKm, LandSquare square, int threads, IProgress<float>? progress, CancellationToken cancellationToken)
     {
         Check(planet, threads);
-        PatchGenerator.Check(square, from.Metres, radiusKm);
         var world = new WorldGenerator.World(planet);
+        return Make(world, new Craters(world), from, radiusKm, square, threads, progress, cancellationToken);
+    }
+
+    /// <param name="roughness">How hilly level ground is.</param>
+    internal static LandPatch Make(WorldGenerator.World world, Craters craters, ILand from, float radiusKm, LandSquare square, int threads, IProgress<float>? progress, CancellationToken cancellationToken, float roughness = .004f)
+    {
+        PatchGenerator.Check(square, from.Metres, radiusKm);
         var frame = new PatchFrame(square, radiusKm);
-        var craters = new Craters(world);
         var limit = new ParallelOptions { MaxDegreeOfParallelism = threads, CancellationToken = cancellationToken };
         var under = new Under(from, frame, craters, limit);
         progress?.Report(.05f);
@@ -120,7 +129,7 @@ public sealed class AirlessGenerator
             {
                 var (height, slope) = under.At(left + i % Craters.Side, top + i / Craters.Side);
                 tile.Height[i] += height;
-                rough[i] = Math.Min(.004f + .15f * slope, .1f);
+                rough[i] = Math.Min(roughness + .15f * slope, .1f);
             }
             // Hills of every size between the last that the bigger land could show and the first that this can.
             for (int power = (int)Math.Floor(Math.Log2(from.Metres * 2.5)); Math.Pow(2, power) >= frame.Metres * 2.5; power--)
@@ -174,14 +183,14 @@ public sealed class AirlessGenerator
     }
 
     /// The bigger land under a square and a little way round it, without its craters.
-    private sealed class Under
+    internal sealed class Under
     {
         /// How many of the bigger land's cells round the square are looked at: how far borders wander, and one more each to mix and to find slopes.
         private const int Round = 6;
         private const float Furthest = 4f;
         private readonly double _scale, _left, _top;    // the bigger land's cells for each of the square's points, and where its first one is
         private readonly int _firstColumn, _firstRow, _columns;
-        private readonly float[] _height, _slope;
+        private readonly float[] _height, _slope, _sand;
         private readonly GroundType[] _kind;
 
         public Under(ILand from, PatchFrame frame, Craters craters, ParallelOptions limit)
@@ -194,6 +203,7 @@ public sealed class AirlessGenerator
             _columns = tiles * Craters.Side;
             _height = new float[_columns * _columns];
             _slope = new float[_height.Length];
+            _sand = new float[_height.Length];
             _kind = new GroundType[_height.Length];
             var known = new bool[_height.Length];
             Parallel.For(0, tiles * tiles, limit, () => new Craters.Tile(), (number, _, tile) =>
@@ -226,7 +236,7 @@ public sealed class AirlessGenerator
                 {
                     if (cells[i] < 0) continue;
                     int at = (top + i / Craters.Side) * _columns + left + i % Craters.Side;
-                    (_height[at], _kind[at], known[at]) = (from.Height(cells[i]) - tile.Height[i], from.Ground(cells[i]), true);
+                    (_height[at], _kind[at], _sand[at], known[at]) = (from.Height(cells[i]) - tile.Height[i], from.Ground(cells[i]), from.Sand(cells[i]), true);
                 }
                 return tile;
             }, _ => { });
@@ -238,6 +248,7 @@ public sealed class AirlessGenerator
                     if (known[at]) continue;
                     int inC = Math.Clamp(_firstColumn + c, 0, from.Total - 1) - _firstColumn, inR = Math.Clamp(_firstRow + r, 0, from.Total - 1) - _firstRow;
                     (_height[at], _kind[at]) = ((_height[inR * _columns + c] + _height[r * _columns + inC]) / 2, _kind[inR * _columns + inC]);
+                    _sand[at] = (_sand[inR * _columns + c] + _sand[r * _columns + inC]) / 2;
                 }
             for (int r = 1; r < last; r++)
                 for (int c = 1; c < last; c++)
@@ -249,7 +260,12 @@ public sealed class AirlessGenerator
         }
 
         /// The height at one of the square's points, smoothly between the bigger land's, and how steep it is.
-        public (float Height, float Slope) At(int column, int row)
+        public (float Height, float Slope) At(int column, int row) => Mixed(column, row, _height, _slope);
+
+        /// How much sand there is at one of them, from 0 to 1.
+        public float Sand(int column, int row) => Mixed(column, row, _sand, _sand).Item1;
+
+        private (float, float) Mixed(int column, int row, float[] one, float[] two)
         {
             double x = _left + column * _scale - _firstColumn, y = _top + row * _scale - _firstRow;
             int c = (int)(x + .5), r = (int)(y + .5), at = r * _columns + c;
@@ -258,7 +274,7 @@ public sealed class AirlessGenerator
             float top = .5f * (.5f - v) * (.5f - v), bottom = .5f * (.5f + v) * (.5f + v), centre = 1f - top - bottom;
             float Row(float[] of, int i) => left * of[i - 1] + middle * of[i] + right * of[i + 1];
             float Mix(float[] of) => top * Row(of, at - _columns) + centre * Row(of, at) + bottom * Row(of, at + _columns);
-            return (Mix(_height), Mix(_slope));
+            return (Mix(one), one == two ? 0f : Mix(two));
         }
 
         /// What the ground is at a point, looking so many of the bigger land's cells to one side.

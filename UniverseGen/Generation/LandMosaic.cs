@@ -81,4 +81,5 @@ internal sealed class LandMosaic : ILand
     public float Flow(int cell) => PlanetLand.ByteToFlow(Patch(cell).Flow[cell & _mask]);
     public int Downstream(int cell) => Patch(cell).Downstream[cell & _mask];
     public GroundType Ground(int cell) => Patch(cell).Ground[cell & _mask];
+    public float Sand(int cell) => Patch(cell).Sand is { } sand ? sand[cell & _mask] / 255f : 0f;
 }
