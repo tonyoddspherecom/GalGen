@@ -10,7 +10,7 @@ namespace UniverseGen.Models;
 /// </summary>
 public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float radiusKm, short[] heights, ushort[] cover, byte[] flow, byte[] downstream, GroundType[] ground) : ILand
 {
-    /// Sea, where water stops.
+    /// Sea, where water stops; and everywhere on a planet without any.
     public const byte Nowhere = 255;
 
     public CubeGrid Grid { get; } = grid;
@@ -29,6 +29,8 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     /// What's on top.
     public GroundType[] Ground { get; } = ground;
 
+    internal bool InSea(int cell) => Sea != SeaType.None && Downstream[cell] == Nowhere;
+
     double ILand.Metres => RadiusKm * 1000.0 * Math.Sqrt(4 * Math.PI / Grid.Count);
     int ILand.Total => Grid.Size;
     float ILand.Lake(int cell) => Ground[cell] == GroundType.Water && Heights[cell] + Cover[cell] > 0 && Cover[cell] > 0 && !((ILand)this).Sea(cell) ? Heights[cell] + Cover[cell] : float.NaN;
@@ -37,7 +39,7 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     (double X, double Y, double Z) ILand.Where(int cell) => Grid.Direction(cell);
     float ILand.Height(int cell) => Heights[cell];
     float ILand.Ice(int cell) => Ground[cell] == GroundType.Ice && Downstream[cell] != Nowhere ? Cover[cell] : 0f;
-    bool ILand.Sea(int cell) => Downstream[cell] == Nowhere;
+    bool ILand.Sea(int cell) => InSea(cell);
     float ILand.Flow(int cell) => ByteToFlow(Flow[cell]);
     int ILand.Onward(int cell) => Downstream[cell] == Nowhere ? -1 : Grid.Next(cell, Downstream[cell]);
     GroundType ILand.Ground(int cell) => Ground[cell];

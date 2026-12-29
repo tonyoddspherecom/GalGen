@@ -30,7 +30,7 @@ public sealed partial class PatchGenerator
         return Make(planet, new LandMosaic(square, from), like.RadiusKm, square, passes, threads, progress, cancellationToken);
     }
 
-    private static void Check(LandSquare square, double metres, float radiusKm)
+    internal static void Check(LandSquare square, double metres, float radiusKm)
     {
         if (!square.IsValid) throw new ArgumentOutOfRangeException(nameof(square), "There's no such square.");
         if (square.Size < 128 || square.Size > 16384 || !int.IsPow2(square.Size)) throw new ArgumentOutOfRangeException(nameof(square), "Its size must be a power of two, from 128 to 16384.");

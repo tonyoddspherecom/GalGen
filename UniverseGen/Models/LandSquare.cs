@@ -15,7 +15,8 @@ namespace UniverseGen.Models;
 /// <param name="Size">How many points there are along each side of the square: a power of two, at least 128.</param>
 public readonly record struct LandSquare(int Face, int Column, int Row, int Across, int Size)
 {
-    /// The usual steps down from a whole planet: Lands are about 1,000 km across, each of 20 by 20 Grounds, each of 6 by 6 Sites.
+    /// The usual steps down from a whole planet: Lands are about 1,000 km across, each of 20 by 20 Grounds, each of 6 by 6 Sites. A small moon has one Land to a face, however small
+    /// that is, and as many Grounds in it as there's room for at their usual size.
     public const int GroundsInLand = 20, SitesInGround = 6, LandSize = 2048, GroundSize = 2048, SiteSize = 8192;
 
     /// The Land in a direction from the planet's centre, with points about 500 m apart.
@@ -29,7 +30,8 @@ public readonly record struct LandSquare(int Face, int Column, int Row, int Acro
     public static int AcrossFace(float radiusKm, LandStep step)
     {
         int lands = Math.Max((int)Math.Round(radiusKm * FaceSide / 1024), 1);
-        return step switch { LandStep.Planet => 1, LandStep.Land => lands, LandStep.Ground => lands * GroundsInLand, _ => lands * GroundsInLand * SitesInGround };
+        int grounds = lands > 1 ? lands * GroundsInLand : Math.Max((int)Math.Round(radiusKm * FaceSide / 1024 * GroundsInLand), 1);
+        return step switch { LandStep.Planet => 1, LandStep.Land => lands, LandStep.Ground => grounds, _ => grounds * SitesInGround };
     }
 
     /// How long the side of a face is, on average, on a planet with a radius of 1.

@@ -40,7 +40,7 @@ public sealed class WorldGenerator
     public PlanetSurface? Generate(StarSystemBody planet, Moon moon, int size) => HasSurface(moon) ? Generate(AsPlanet(planet, moon), size) : null;
 
     /// A moon as if it were a planet in its own right, which is all its surface depends on.
-    private static StarSystemBody AsPlanet(StarSystemBody planet, Moon moon)
+    public static StarSystemBody AsPlanet(StarSystemBody planet, Moon moon)
     {
         float radius = moon.RadiusKm / 6371f, warmth = StarSystemGenerator.WithoutGreenhouse(planet.TemperatureK, planet.Atmosphere);
         // The nearest moons of a gas giant are kneaded by its pull until they melt, as Io is. Big cold ones are half ice.
@@ -197,7 +197,7 @@ public sealed class WorldGenerator
 
         /// The land at eight places. `finest` is the highest frequency worth adding, for how close the samples are.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        private Shape At(V x, V y, V z, float finest)
+        private Shape At(V x, V y, V z, float finest, bool craters = true)
         {
             V one = V.One, zero = V.Zero;
             // Bent out of shape a little, so that nothing follows a straight line or a circle.
@@ -264,7 +264,7 @@ public sealed class WorldGenerator
                 edge = Vector256.Max(Vector256.Max(lines, fine * .8f), zero) * _cracks;
                 height -= edge * 500f;
             }
-            if (_craters > 0f) height += Pits(x, y, z, finest, .85f, _craters, _seed + 61, cones: false);
+            if (_craters > 0f && craters) height += Pits(x, y, z, finest, .85f, _craters, _seed + 61, cones: false);
             if (_volcanoes > 0f) height += Pits(x, y, z, finest, .42f, _volcanoes, _seed + 71, cones: true);
             return new Shape(height, mountain, edge, crust);
         }
@@ -460,6 +460,28 @@ public sealed class WorldGenerator
         internal float RadiusKm => _radiusKm;
         internal float Gravity => _planet.GravitySurface;
         internal int Seed => _seed;
+        /// How thick with craters it is, from 0 to 1.
+        internal float Cratering => _craters;
+        /// The height of a high mountain, in metres.
+        internal float Relief => _relief;
+
+        /// The heights of one row of cells as they'd be without craters, for a world without seas.
+        internal void RowUnderCraters(CubeGrid grid, int row, float[] heights, byte[] mountains, byte[] edges)
+        {
+            int size = grid.Size;
+            float[] x = new float[size], y = new float[size], z = new float[size];
+            Place(grid, row / size, row % size, x, y, z);
+            Span<float> mountain = stackalloc float[8], edge = stackalloc float[8];
+            for (int i = 0; i < size; i += 8)
+            {
+                Shape s = At(Vector256.Create(x, i), Vector256.Create(y, i), Vector256.Create(z, i), size / MathF.PI, craters: false);
+                int at = row * size + i;
+                (s.Height - Vector256.Create(_level)).CopyTo(heights, at);
+                s.Mountain.CopyTo(mountain);
+                s.Edge.CopyTo(edge);
+                for (int k = 0; k < 8; k++) (mountains[at + k], edges[at + k]) = ((byte)Math.Clamp(mountain[k] * 128f, 0f, 255f), (byte)Math.Clamp(edge[k] * 128f, 0f, 255f));
+            }
+        }
 
         /// How wet it is in a direction from the planet's centre, from 0 to 1.
         internal float RainAt(float x, float y, float z)
@@ -535,9 +557,9 @@ public sealed class WorldGenerator
             return height + rough * uneven * (Vector256.Create(90f) + high + deep);
         }
 
-        /// What the ground is along one row of cells, for the heights they have now.
+        /// What the ground is along one row of cells, for the heights they have now. Worlds without seas have no rain either.
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-        internal void RowGround(CubeGrid grid, int row, float[] heights, byte[] mountains, byte[] edges, byte[] rain, bool[] sea, GroundType[] ground)
+        internal void RowGround(CubeGrid grid, int row, float[] heights, byte[] mountains, byte[] edges, byte[]? rain, bool[]? sea, GroundType[] ground)
         {
             int size = grid.Size;
             float[] x = new float[size], y = new float[size], z = new float[size];
@@ -552,8 +574,8 @@ public sealed class WorldGenerator
                 for (int k = 0; k < 8; k++)
                 {
                     int at = row * size + i + k;
-                    float height = sea[at] ? Math.Min(heights[at], -1f) : Math.Max(heights[at], 0f);
-                    ground[at] = Ground(height, mountains[at] / 128f, edges[at] / 128f, patch[k], wide[k], y[i + k], rain[at] / 255f);
+                    float height = sea == null ? heights[at] : sea[at] ? Math.Min(heights[at], -1f) : Math.Max(heights[at], 0f);
+                    ground[at] = Ground(height, mountains[at] / 128f, edges[at] / 128f, patch[k], wide[k], y[i + k], rain == null ? 0f : rain[at] / 255f);
                 }
             }
         }
