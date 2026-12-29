@@ -12,6 +12,8 @@ public sealed partial class PatchGenerator
     private sealed partial class Work
     {
         private const byte Reached = 1, Leads = 2, Waits = 4;
+        /// What Collect marks rivers' courses with. Sort leaves every point as 255, and Fill starts again from nothing.
+        private const byte Full = 8;
         private readonly byte[] _state;
 
         /// <summary>Works out how high water stands everywhere, which way it runs from each point, and an order to go through the points in.</summary>

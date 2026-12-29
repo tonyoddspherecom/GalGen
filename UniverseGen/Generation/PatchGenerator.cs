@@ -71,7 +71,10 @@ public sealed partial class PatchGenerator
                 Did(s, .75);
             }
         }
-        work!.Route();
+        // Breach can deal with most of these, along with everything else.
+        work!.Deepen();
+        work.Raise();
+        work.Route();
         Did(size, 1);
         if (work.Breach()) work.Route();
         // Bringing the edges back to their shape makes some of the hollows there again.
@@ -80,6 +83,7 @@ public sealed partial class PatchGenerator
         Did(size, 1);
         work.Route();
         work.Collect();
+        work.Rescue();
         Did(size, 1);
         LandPatch land = work.Finish();
         Did(size, 1);
@@ -110,7 +114,6 @@ public sealed partial class PatchGenerator
         private readonly bool[] _sea, _outlet;
         private readonly bool[] _cut;           // where water has cut its way out of a hollow
         private float[]? _stand;                // how high the bigger land's lakes stand, or NaN; or null if there are none
-        private readonly int[] _edge;           // the bigger land's cells along each side: top, bottom, left, right
         private int[] _order = [];
         private int _land;
         private readonly float[] _runoff;       // metres a year, for each row and column of a coarse grid
@@ -118,6 +121,8 @@ public sealed partial class PatchGenerator
         private readonly List<(int Cell, float Flow)> _in = [];
         /// Where streams come in, and where trickles sink.
         private readonly HashSet<int> _streams = [], _sunk = [];
+        /// Where there turned out to be no lower ground to cut a way out to.
+        private readonly HashSet<int> _low = [];
 
         public Work(WorldGenerator.World world, ILand from, PatchFrame frame, double finest, int threads, Work? coarser)
         {
@@ -140,7 +145,6 @@ public sealed partial class PatchGenerator
             _outlet = new bool[count];
             _cut = new bool[count];
             _state = new byte[count];
-            _edge = new int[_size * 4];
             _runoff = new float[Coarse * Coarse];
             for (int j = 0; j < Coarse; j++)
                 for (int i = 0; i < Coarse; i++)
@@ -189,10 +193,6 @@ public sealed partial class PatchGenerator
             for (int i = 0; i < _size; i++)
             {
                 var (cell, right, down) = Under(i, row, columns, rows);
-                if (row == 0) _edge[i] = cell;
-                if (row == _size - 1) _edge[_size + i] = cell;
-                if (i == 0) _edge[_size * 2 + row] = cell;
-                if (i == _size - 1) _edge[_size * 3 + row] = cell;
                 _sea[row * _size + i] = _from.Sea(cell);        // for now: FindSea settles it
                 float l = .5f * (.5f - right) * (.5f - right), r = .5f * (.5f + right) * (.5f + right), m = 1f - l - r;
                 float t = .5f * (.5f - down) * (.5f - down), b = .5f * (.5f + down) * (.5f + down), c = 1f - t - b;
@@ -419,7 +419,6 @@ public sealed partial class PatchGenerator
         /// Finds where water leaves the square, and where the bigger land's rivers come in.
         private void Edges()
         {
-            var near = new HashSet<int>();
             int lowest = -1;
             for (int i = 0; i < _size * 4; i++)
             {
@@ -428,39 +427,9 @@ public sealed partial class PatchGenerator
                 int cell = row * _size + column;
                 if (_sea[cell]) continue;
                 if (lowest < 0 || _rise[cell] < _rise[lowest]) lowest = cell;
-                int parent = _edge[i], next = Onward(parent);
-                near.Add(parent);
-                for (int way = 0; way < CubeGrid.Ways; way++) if (_from.Next(parent, way) is var n && n >= 0) near.Add(n);
-                if (next < 0 || !Inside(next, out _, out _)) _outlet[cell] = true;
             }
-            // Rivers cross each edge at one place, the same whichever side it's seen from: where the land there is lowest.
+            // Every river that crosses an edge has a course of its own, the same whichever side it's seen from.
             var gates = new List<(int Cell, bool In)>();
-            int reach = Math.Max((int)(_from.Metres / _metres * 1.5), 1);
-            foreach (int parent in near.Order())
-            {
-                int next = Onward(parent);
-                float flow = _from.Flow(parent);
-                // The bigger ones have courses of their own: see Lead.
-                if (next < 0 || flow < .001f || flow >= Least) continue;
-                bool from = Inside(parent, out double c0, out double r0), to = Inside(next, out double c1, out double r1);
-                if (from == to) continue;
-                double t = from ? 1 : 0;
-                foreach (var (a, b) in new[] { (c0, c1), (r0, r1) })
-                    foreach (double side in new[] { -.5, _size - .5 })
-                        if ((a - side) * (b - side) < 0) t = from ? Math.Min(t, (a - side) / (a - b)) : Math.Max(t, (a - side) / (a - b));
-                double column = c0 + (c1 - c0) * t, row = r0 + (r1 - r0) * t;
-                bool upright = Math.Min(Math.Abs(column + .5), Math.Abs(column - _size + .5)) < Math.Min(Math.Abs(row + .5), Math.Abs(row - _size + .5));
-                int x = Math.Clamp((int)Math.Round(column), 0, _size - 1), y = Math.Clamp((int)Math.Round(row), 0, _size - 1), best = y * _size + x;
-                for (int k = -reach; k <= reach; k++)
-                {
-                    int c = upright ? x : x + k, r = upright ? y + k : y;
-                    if ((uint)c < (uint)_size && (uint)r < (uint)_size && _rise[r * _size + c] < _rise[best]) best = r * _size + c;
-                }
-                if (_sea[best]) continue;
-                if (to) _in.Add((best, flow));
-                else if (flow < .05f) continue;
-                Gate(gates, best, to, reach);
-            }
             Lead(gates);
             for (int cell = 0; cell < _led.Length; cell++) if (_led[cell] != PlanetLand.Nowhere) _outlet[cell] = false;
             foreach (var (cell, inward) in gates) if (!inward && _led[cell] == PlanetLand.Nowhere) _outlet[cell] = true;
@@ -508,9 +477,11 @@ public sealed partial class PatchGenerator
             float area = _metres * _metres / SecondsInYear;
             Parallel.For(0, _size, Limit, row => { for (int cell = row * _size, end = cell + _size; cell < end; cell++) _flow[cell] = _sea[cell] ? 0f : RunoffAt(cell) * area; });
             foreach (var (cell, flow) in _in) _flow[cell] += flow;
+            foreach (int cell in _full.Keys) _state[cell] = Full;
             for (int i = _land - 1; i >= 0; i--)
             {
                 int cell = _order[i];
+                if (_state[cell] == Full) _flow[cell] = Math.Clamp(_flow[cell], _full[cell], _full[cell] * 1.5f);
                 if (_down[cell] == PlanetLand.Nowhere) continue;
                 int next = cell + _offsets[_down[cell]];
                 if (!_sea[next]) _flow[next] += _flow[cell];
@@ -695,32 +666,76 @@ public sealed partial class PatchGenerator
             _sunk.Add(cell);
         }
 
-        /// Cuts ways out for the streams that come in at hollows on the edge, and for lakes that would stand higher than they do in the bigger land.
-        public bool Breach()
+        /// Only trickles may sink. If a real stream has come of one, it has to find a way to where the bigger land has rivers cross: the square over the edge doesn't know of it.
+        public void Rescue()
         {
-            bool any = false;
-            // Only trickles sink. If a real stream has come of one, it has to find a way out.
-            foreach (int cell in _sunk.Where(cell => _flow[cell] > Least * .2f).ToArray())
+            // What's cut for one can bring more water to another.
+            for (int round = 0; round < 4 && Raise(); round++)
             {
-                any = true;
+                Route();
+                Through();
+                Route();
+                Collect();
+            }
+            // A pool on the edge would stop at it. What still can't get out has to sink, unless it's part of a lake or a river, which would run off into it.
+            bool any = false;
+            foreach (var (from, to, step) in Hollows())
+                for (int cell = from; cell != to + step; cell += step)
+                    if (Lowest(cell, step) && !Backed(cell)) { Sink(cell); any = true; }
+            if (!any) return;
+            Route();
+            Collect();
+        }
+
+        /// Whether the pool that a place is in is one with a river or one of the bigger land's lakes.
+        private bool Backed(int cell)
+        {
+            var pool = new List<int> { cell };
+            var seen = new HashSet<int> { cell };
+            for (int i = 0; i < pool.Count; i++)
+            {
+                if (_led[pool[i]] != PlanetLand.Nowhere || Stands(pool[i])) return true;
+                for (int way = 0; way < CubeGrid.Ways; way++)
+                    if (Next(pool[i], way) is var n && n >= 0 && !_sea[n] && _level[n] > _height[n] && seen.Add(n)) pool.Add(n);
+            }
+            return false;
+        }
+
+        /// Finds the streams that sink, and has them stop doing so. Whether there were any.
+        public bool Raise()
+        {
+            int[] streams = [.. _sunk.Where(cell => _flow[cell] > Trickle && !_low.Contains(cell)).Order()];
+            foreach (int cell in streams)
+            {
                 _sunk.Remove(cell);
                 _outlet[cell] = false;
                 _streams.Add(cell);
             }
-            if (any) Route();
+            return streams.Length > 0;
+        }
+
+        private bool Through()
+        {
+            bool any = false;
             foreach (var (from, to, step) in Hollows())
             {
-                bool river = false;
-                for (int cell = from; cell != to + step; cell += step) river |= _led[cell] != PlanetLand.Nowhere;
                 for (int cell = from; cell != to + step; cell += step)
                     if (Lowest(cell, step))
                     {
                         any = true;
                         // Rivers always get through.
+                        bool river = _led[cell] != PlanetLand.Nowhere;
                         float most = river ? float.MaxValue : _streams.Contains(cell) ? _metres * .3f + 3f : _metres * .1f + 1f;
-                        if (!Cut(cell, _height[cell], most) && !river) Sink(cell);
+                        if (!Cut(cell, _height[cell], most, river ? 400_000 : 20_000) && !river) { Sink(cell); _low.Add(cell); }
                     }
             }
+            return any;
+        }
+
+        /// Cuts ways out for the streams that come in at hollows on the edge, and for lakes that would stand higher than they do in the bigger land.
+        public bool Breach()
+        {
+            bool any = Through();
             var seen = new bool[_height.Length];
             var lake = new Stack<int>();
             for (int start = 0; start < _height.Length && _stand != null; start++)
@@ -738,20 +753,19 @@ public sealed partial class PatchGenerator
                             if (Before(n, first)) first = n;
                         }
                 // The lowest is where it runs out.
-                if (_level[first] > _stand![first] + .05f) any |= Cut(first, _stand[first], float.MaxValue);
+                if (_level[first] > _stand![first] + .05f) any |= Cut(first, _stand[first], float.MaxValue, 400_000);
             }
             return any;
         }
 
-        /// Cuts the easiest way out for water from a place, to somewhere lower, if it needn't be cut deeper than it may be. The edges stay as they are.
-        private bool Cut(int start, float height, float most)
+        /// Cuts the easiest way out for water from a place, to somewhere lower, if it needn't be cut deeper than it may be, looking at no more than so many places. The edges stay as they are.
+        private bool Cut(int start, float height, float most, int far)
         {
             var from = new Dictionary<int, int>();
             var costs = new Dictionary<int, float> { [start] = 0f };
             var queue = new PriorityQueue<int, float>();
             queue.Enqueue(start, 0f);
-            // Trickles don't go far for it.
-            int end = -1, far = most < float.MaxValue ? 20_000 : 400_000;
+            int end = -1;
             var done = new HashSet<int>();
             while (end < 0 && done.Count < far && queue.TryDequeue(out int cell, out _))
             {
@@ -760,6 +774,8 @@ public sealed partial class PatchGenerator
                 {
                     int next = Next(cell, side);
                     if (next < 0 || done.Contains(next)) continue;
+                    // Water that comes to a river goes the river's way: cut straight across, it would only stand behind it.
+                    if (_led[cell] != PlanetLand.Nowhere && _led[cell] != side) continue;
                     // Lower ground in the same hollow is no way out: water has to get past what holds it in.
                     bool lower = _sea[next] || _level[next] < height;
                     if (!lower && (OnEdge(next) || _height[next] > height + most)) continue;

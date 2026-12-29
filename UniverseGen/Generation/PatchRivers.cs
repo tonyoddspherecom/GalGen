@@ -47,11 +47,17 @@ public sealed partial class PatchGenerator
         private readonly bool[] _held;
         /// The way on for water on a river's course, which it has to take; or Nowhere.
         private readonly byte[] _led;
+        /// How much water runs at each place on a river's course in the bigger land. It's about as much here, whichever way the streams that feed it run, or squares side by side
+        /// wouldn't agree on what goes from one to the other.
+        private readonly Dictionary<int, float> _full = [];
         /// The ways that rivers go off the square.
         private readonly Dictionary<int, byte> _off = [];
 
         /// The bigger land's rivers that are big enough to follow: smaller ones find their own way.
-        private float Least => Math.Max(.05f, (float)(_from.Metres * _from.Metres * 10 / SecondsInYear));
+        private float Least => Math.Max(.05f, (float)(_from.Metres * _from.Metres * 3 / SecondsInYear));
+
+        /// The biggest stream that may end in a hollow on the edge: a smaller square made from this one wouldn't follow it, so nobody sees that it goes no further.
+        private float Trickle => Math.Max(.05f, (float)(_finest * _finest * 3 / SecondsInYear));
 
         /// Metres from one bend of a river to the next but one, which goes with its width.
         private float Bend(float flow) => 11f * Winding(flow);
@@ -88,6 +94,7 @@ public sealed partial class PatchGenerator
             HashSet<int> under = Under();
             float least = Least, wide = (float)(_from.Metres / _metres);
             var places = new Dictionary<int, (double Column, double Row)>();
+            var crosses = new Dictionary<int, bool>();
             var smooth = new Dictionary<int, (double Column, double Row)>();
             var gentle = new Dictionary<int, float>();
             var ways = new Dictionary<int, (double Column, double Row)[]>();
@@ -163,7 +170,21 @@ public sealed partial class PatchGenerator
                 return steps;
             }
 
-            bool Runs(int cell) => cell >= 0 && !_from.Sea(cell) && _from.Flow(cell) >= least && Onward(cell) >= 0;
+            bool Runs(int cell) => cell >= 0 && !_from.Sea(cell) && _from.Flow(cell) is var flow && (flow >= least || flow >= Trickle && Crosses(cell)) && Onward(cell) >= 0;
+
+            // Whether water goes on from a cell to another square, which has to agree on where. Not only this square's edges, or squares near a corner would see it differently.
+            bool Crosses(int cell)
+            {
+                if (crosses.TryGetValue(cell, out bool known)) return known;
+                int next = Onward(cell);
+                return crosses[cell] = next >= 0 && Square(cell) != Square(next);
+            }
+
+            (double, double) Square(int cell)
+            {
+                var (column, row) = Place(cell);
+                return (Math.Floor((column + .5) / _size), Math.Floor((row + .5) / _size));
+            }
 
             (double Column, double Row) Place(int cell)
             {
@@ -244,7 +265,7 @@ public sealed partial class PatchGenerator
             // Where a river's bends move it from its even course: only sideways, or it would double back on itself.
             (double Column, double Row) Shift(double column, double row, int cell)
             {
-                float width = Winding(Math.Max(_from.Flow(cell), least)), much = Ours(width * 11f) * Gentle(cell);
+                float width = Winding(_from.Flow(cell)), much = Ours(width * 11f) * Gentle(cell);
                 if (much <= 0f || !Runs(cell)) return (0, 0);
                 float far = SpotOf(column, row, width * 4.5f, _world.Seed + 1301) * width * 7.5f * much;
                 var right = Right(cell);
@@ -391,6 +412,7 @@ public sealed partial class PatchGenerator
                     int cell = r * _size + c, next = (r + sr) * _size + c + sc;
                     byte way = 0;
                     while (CubeGrid.Across[way] != sc || CubeGrid.Down[way] != sr) way++;
+                    if (from) _full[cell] = Math.Max(_full.GetValueOrDefault(cell), reach.Flow);
                     if (from && to)
                     {
                         _led[cell] = way;
@@ -434,6 +456,34 @@ public sealed partial class PatchGenerator
                 if (inward) _in.Add((cell, flow));
                 else if (corners.TryGetValue(cell, out float through)) _in.Add((cell, through));
                 Gate(gates, cell, inward, (int)Math.Max(Width(flow) / _metres, 3f));
+            }
+        }
+
+        /// Has rivers wear through anything that would hold them back, apart from the bigger land's lakes. Otherwise they'd stand in long pools behind every hump on their courses.
+        public void Deepen()
+        {
+            var above = new byte[_led.Length];
+            for (int cell = 0; cell < _led.Length; cell++) if (_led[cell] != PlanetLand.Nowhere) above[cell + _offsets[_led[cell]]]++;
+            for (int start = 0; start < _led.Length; start++)
+            {
+                if (_led[start] == PlanetLand.Nowhere || above[start] != 0) continue;
+                // Down from each beginning, as far as where another that hasn't been followed yet runs in.
+                for (int cell = start; _led[cell] != PlanetLand.Nowhere;)
+                {
+                    int next = cell + _offsets[_led[cell]];
+                    if (!_sea[cell] && !_sea[next] && !OnEdge(next) && !Stands(next))
+                    {
+                        float bed = Math.Max(Surface(cell) - _metres * 1e-5f, .02f);
+                        if (bed < _height[next])
+                        {
+                            _height[next] = bed;
+                            for (int way = 0; way < CubeGrid.Ways; way++)
+                                if (Next(next, way) is var n && n >= 0 && !OnEdge(n) && !_sea[n] && !Stands(n) && _led[n] == PlanetLand.Nowhere) _height[n] = Math.Min(_height[n], bed + _metres * .5f);
+                        }
+                    }
+                    cell = next;
+                    if (--above[cell] != 0) break;
+                }
             }
         }
 
