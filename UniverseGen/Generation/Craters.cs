@@ -32,6 +32,8 @@ internal sealed class Craters
     private readonly int _seed;
     private readonly bool _air;
     private readonly float _share = 1f;         // only those newer than this, from 0 to 1
+    private readonly WorldGenerator.World _world;
+    private readonly Cracks? _cracks;           // on worlds of ice
     private readonly double _least;             // the smallest there are, as a radius in metres
 
     public Craters(WorldGenerator.World world)
@@ -39,6 +41,8 @@ internal sealed class Craters
         (_radius, _amount, _relief, _seed) = (world.RadiusKm * 1000.0, world.Cratering, world.Relief, world.Seed);
         // Bowls up to this many metres across, and flat floors with a peak in the middle well beyond it. Weaker pull lets bigger bowls stand.
         _simple = 2500f / Math.Clamp(world.Gravity, .02f, 3f);
+        _world = world;
+        if (world.Icy) (_cracks, _simple) = (new Cracks(world), _simple * .7f);
         _air = world.Air != AtmosphereType.None;
         // Air stops small ones before they land, and wind and dust wear away those that do. Thick air lets only great ones through.
         _least = world.Air switch { AtmosphereType.None => 0, AtmosphereType.Thin => 60, _ => 1200 };
@@ -47,8 +51,8 @@ internal sealed class Craters
     /// <param name="share">How much of them there are: only the newest. 0 is none.</param>
     public Craters(WorldGenerator.World world, float share) : this(world) => (_share, _amount) = (share, share > 0f ? _amount : 0f);
 
-    /// What craters have left on the ground at a point.
-    public const byte Plain = 0, Pale = 1, Bare = 2, Boulder = 3;
+    /// What craters, or cracks in ice, have left on the ground at a point.
+    public const byte Plain = 0, Pale = 1, Bare = 2, Boulder = 3, Dark = 4;
 
     /// Where a tile's points are: in metres from its middle, which is itself in metres from the planet's centre.
     public sealed class Tile
@@ -112,6 +116,7 @@ internal sealed class Craters
         Array.Clear(tile.Height);
         Array.Clear(tile.On);
         tile.Pits.Clear();
+        _cracks?.Open(tile, metres);
         if (_amount <= 0f) return;
         double smallest = Math.Max(metres * 2.2, _least), cell = Biggest * _radius;
         for (int size = 0; cell * Ball > smallest; size++, cell *= Smaller)
@@ -180,12 +185,24 @@ internal sealed class Craters
                     var at = new Vector3((float)(cx * onto - tile.X), (float)(cy * onto - tile.Y), (float)(cz * onto - tile.Z));
                     if (at.Length() > far) continue;
                     age /= chance;
+                    // Fresh ice has covered all but the newest, and those too big to be covered.
+                    if (_cracks != null && radius < 60_000 && reach > cell * .5)
+                    {
+                        float r = (float)(1 / away), fresh = _world.Fresh(Vector256.Create((float)cx * r), Vector256.Create((float)cy * r), Vector256.Create((float)cz * r))[0];
+                        if (age > 1f - .93f * fresh) continue;
+                    }
                     float across = (float)(2 * ball), depth = Math.Min(Math.Min(.2f * across, 2000f * MathF.Pow(across / 10_000f, .3f)), _relief * .7f) * (float)(radius / ball);
                     // Small ones wear away soonest, so most of those there are at any time are old.
                     float small = Math.Clamp(1f - MathF.Log10(across / 60f) / 2.2f, 0f, 1f), since = 1f - age;
                     float strength = .25f + .75f * since * MathF.Sqrt(since);
                     strength += (since * since * .92f + .05f - strength) * small;
                     float worn = Math.Min(age * (.55f + .6f * small), 1f);
+                    // Ice gives way in time, and the sooner the bigger the crater: great ones are hardly more than a ring.
+                    if (_cracks != null)
+                    {
+                        float slumped = Math.Clamp(MathF.Log10(across / 3000f) / 1.6f, 0f, 1f);
+                        (worn, strength) = (Math.Max(worn, slumped * (.35f + .5f * age)), strength * (.85f - .5f * slumped));
+                    }
                     // Wind rounds off the rims and half fills them with dust.
                     if (_air) (worn, strength) = (.35f + .65f * Math.Min(worn + .4f * small, 1f), strength * (.8f - .3f * small));
                     tile.Pits.Add(new Pit(at, (float)radius, depth * strength, worn, age, Mix(h)));
@@ -341,7 +358,8 @@ internal sealed class Craters
                     var away = new Vector3(tile.Dx[i] - pit.At.X, tile.Dy[i] - pit.At.Y, tile.Dz[i] - pit.At.Z);
                     float t = away.Length() / pit.Radius;
                     if (t > furthest) continue;
-                    if (t < .5f) { tile.On[i] = 2f * pit.Radius > _simple * 1.4f ? Bare : Pale; continue; }
+                    // The floor of a great one in ice has filled with fresh ice, not rock.
+                    if (t < .5f) { tile.On[i] = 2f * pit.Radius > _simple * 1.4f && !(_cracks != null && pit.Radius > 25_000) ? Bare : Pale; continue; }
                     // A few waves round the crater, all out of step.
                     var way = new Complex(Vector3.Dot(away, east), Vector3.Dot(away, north)) / Math.Max(away.Length(), 1e-6f);
                     Complex w3 = way * way * way, w7 = w3 * w3 * way, w12 = w7 * w3 * way * way;
@@ -374,6 +392,7 @@ internal sealed class Craters
                     if (near > 0f) many += (1f - pit.Worn / .3f) * .3f * (t < .8f ? .3f : near * near * near);
                 }
                 // The bigger the fewer.
+                if (_cracks != null) many *= .5f;
                 many *= stone.Radius > 3.2f ? .1f : stone.Radius > 1.8f ? .4f : 1f;
                 if ((stone.Chance >> 8) * (1f / (1 << 24)) >= many || !Box(tile, stone.At, stone.Radius, out int left, out int right, out int top, out int bottom)) continue;
                 float squash = .55f + (stone.Chance & 255) * .0025f;

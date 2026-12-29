@@ -481,7 +481,14 @@ public sealed class WorldGenerator
         /// Whether it's a dry world as it was long ago.
         internal bool Past => _past;
         internal AtmosphereType Air => _planet.Atmosphere;
-                /// How thick with craters it is, from 0 to 1.
+        /// Whether its crust is ice.
+        internal bool Icy => _planet.Type == BodyType.Frozen;
+        /// How cracked that is, from 0 to 1.
+        internal float Cracking => _cracks;
+        /// How far eight places are into plains where fresh ice has covered what was there, from 0 to 1. They're the bright ones.
+        internal V Fresh(V x, V y, V z) =>
+            Vector256.Min(Vector256.Max((SphereNoise.Rolling(x, y, z, 1.8f, 60f, _seed + 82) + SphereNoise.Rolling(x, y, z, 7f, 240f, _seed + 81, .6f) * .4f + Vector256.Create(.08f)) * -7f, V.Zero), V.One);
+        /// How thick with craters it is, from 0 to 1.
         internal float Cratering => _craters;
         /// The height of a high mountain, in metres.
         internal float Relief => _relief;

@@ -18,7 +18,7 @@ internal sealed class Dunes(WorldGenerator.World world)
     private readonly int _seed = world.Seed;
 
     /// Waves of one size. How far apart they are and how high, in metres; and whether they're long ones that lie along the wind.
-    private readonly record struct Wave(float Length, float Height, bool Along, int Salt);
+    internal readonly record struct Wave(float Length, float Height, bool Along, int Salt);
 
     private static readonly Wave[] Waves =
     [
@@ -30,10 +30,10 @@ internal sealed class Dunes(WorldGenerator.World world)
     private static readonly Wave Carved = new(210, 11, true, 307);
 
     /// The furthest that a smallest wave's points may be apart, next to its length.
-    private const float Fewest = 5f;
+    internal const float Fewest = 5f;
 
     /// A patch of waves: its middle, in metres from the tile's; where in the wave it is there, from 0 to 1; which way they travel; which way their crests lie; and how strong they are there.
-    private readonly record struct Patch(Vector3 At, float Phase, Vector3 On, Vector3 Crest, float Strength);
+    internal readonly record struct Patch(Vector3 At, float Phase, Vector3 On, Vector3 Crest, float Strength);
 
     /// <summary>Finds how thick the dunes on a tile are.</summary>
     /// <param name="metres">How far apart the square's points are.</param>
@@ -103,13 +103,13 @@ internal sealed class Dunes(WorldGenerator.World world)
     }
 
     /// Gives a place to every cell of so many metres that the ground goes through, if it's near enough to a tile: metres from the tile's middle, its direction from the planet's centre, and a number for it.
-    private IEnumerable<(Vector3 At, Vector3 Up, uint Chance)> Places(Craters.Tile tile, double cell, double reach, int salt)
+    internal static IEnumerable<(Vector3 At, Vector3 Up, uint Chance)> Places(Craters.Tile tile, double radius, double cell, double reach, int seed)
     {
         double far = tile.Far + reach, wide = far + cell;
         int x0 = (int)Math.Floor((tile.X - wide) / cell), x1 = (int)Math.Floor((tile.X + wide) / cell);
         int y0 = (int)Math.Floor((tile.Y - wide) / cell), y1 = (int)Math.Floor((tile.Y + wide) / cell);
         int z0 = (int)Math.Floor((tile.Z - wide) / cell), z1 = (int)Math.Floor((tile.Z + wide) / cell);
-        double most = _radius + cell * 1.5, least = _radius - cell * 1.5;
+        double most = radius + cell * 1.5, least = radius - cell * 1.5;
         for (int z = z0; z <= z1; z++)
             for (int y = y0; y <= y1; y++)
             {
@@ -118,11 +118,11 @@ internal sealed class Dunes(WorldGenerator.World world)
                 {
                     double mx = (x + .5) * cell, m = mx * mx + yz;
                     if (m > most * most || m < least * least) continue;
-                    uint h = (uint)SphereNoise.Hash(Vector256.Create(x), Vector256.Create(y), Vector256.Create(z), _seed + salt)[0], g = Mix(h);
+                    uint h = (uint)SphereNoise.Hash(Vector256.Create(x), Vector256.Create(y), Vector256.Create(z), seed)[0], g = Mix(h);
                     double px = (x + (double)Part(h, 0)) * cell, py = (y + (double)Part(h, 10)) * cell, pz = (z + (double)Part(h, 20)) * cell;
                     double away = Math.Sqrt(px * px + py * py + pz * pz);
-                    if (Math.Abs(away - _radius) > cell * .5) continue;
-                    double onto = _radius / away;
+                    if (Math.Abs(away - radius) > cell * .5) continue;
+                    double onto = radius / away;
                     var at = new Vector3((float)(px * onto - tile.X), (float)(py * onto - tile.Y), (float)(pz * onto - tile.Z));
                     if (at.Length() <= far) yield return (at, new Vector3((float)(px / away), (float)(py / away), (float)(pz / away)), g);
                 }
@@ -136,7 +136,7 @@ internal sealed class Dunes(WorldGenerator.World world)
     {
         patches.Clear();
         var (_, along) = Reach(wave);
-        foreach (var (at, up, chance) in Places(tile, wave.Length * (wave.Along ? 1.75 : 1.35), wave.Length * along, wave.Salt))
+        foreach (var (at, up, chance) in Places(tile, _radius, wave.Length * (wave.Along ? 1.75 : 1.35), wave.Length * along, _seed + wave.Salt))
         {
             var (inLines, inStars) = Kinds(up);
             float strength = wave == Carved ? Soft(up) : (wave.Length < 1000 ? 1f : wave.Along ? inLines : 1f - inLines) * (1f - inStars * (wave.Length < 1000 ? .5f : 1f));
@@ -178,7 +178,7 @@ internal sealed class Dunes(WorldGenerator.World world)
     private static V Smooth(V x) => x * x * (Vector256.Create(3f) - x * 2f);
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void Ridges(Craters.Tile tile, Wave wave, List<Patch> patches, float[] sand, float[] thick)
+    internal static void Ridges(Craters.Tile tile, Wave wave, List<Patch> patches, float[] sand, float[] thick)
     {
         var (across, along) = Reach(wave);
         float often = 1f / wave.Length, perAcross = often / across, perAlong = often / along;
@@ -232,7 +232,7 @@ internal sealed class Dunes(WorldGenerator.World world)
         foreach (float s in sand) some |= s is > .02f and < .5f;
         if (!some) return;
         const float biggest = 125f;
-        foreach (var (at, up, chance) in Places(tile, 340, biggest * 2.6, 305))
+        foreach (var (at, up, chance) in Places(tile, _radius, 340, biggest * 2.6, _seed + 305))
         {
             // They travel in swarms.
             if (Part(chance, 0) > .35f + 1.6f * Noise(up, (float)(_radius / 9000), 315)) continue;
@@ -262,7 +262,7 @@ internal sealed class Dunes(WorldGenerator.World world)
     private void Stars(Craters.Tile tile, float[] sand, float[] thick)
     {
         const float biggest = 1150f;
-        foreach (var (at, up, chance) in Places(tile, 1500, biggest * 1.1, 306))
+        foreach (var (at, up, chance) in Places(tile, _radius, 1500, biggest * 1.1, _seed + 306))
         {
             var (_, inStars) = Kinds(up);
             if (inStars <= 0f) continue;

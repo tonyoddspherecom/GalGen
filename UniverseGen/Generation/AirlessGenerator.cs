@@ -59,7 +59,7 @@ public sealed class AirlessGenerator
         Parallel.For(0, PlanetSurface.Faces * size, limit, row =>
         {
             world.RowGround(grid, row, land, mountains, edges, null, null, ground);
-            for (int cell = row * size; cell < (row + 1) * size; cell++) ground[cell] = Kind(ground[cell], on[cell]);
+            for (int cell = row * size; cell < (row + 1) * size; cell++) ground[cell] = Kind(ground[cell], on[cell], world.Icy);
         });
         var heights = new short[grid.Count];
         for (int i = 0; i < heights.Length; i++) heights[i] = (short)Math.Clamp(MathF.Round(land[i]), short.MinValue, short.MaxValue);
@@ -94,8 +94,10 @@ public sealed class AirlessGenerator
         return ways;
     }
 
-    private static GroundType Kind(GroundType kind, byte on) => on switch
+    private static GroundType Kind(GroundType kind, byte on, bool icy) => on switch
     {
+        // What's thrown out of ice is clean and white.
+        Craters.Pale when icy => GroundType.Snow, Craters.Bare or Craters.Boulder when icy => GroundType.Ice, Craters.Dark => GroundType.Dust,
         // Rubble lies on frost as it does on rock.
         Craters.Pale => GroundType.Dust, Craters.Bare or Craters.Boulder => GroundType.Rock, _ => kind,
     };
@@ -146,7 +148,7 @@ public sealed class AirlessGenerator
             {
                 int column = left + i % Craters.Side, row = top + i / Craters.Side, cell = row * size + column;
                 heights[cell] = tile.Height[i];
-                ground[cell] = Kind(under.Kind(column, row, wander[i], wander[Craters.Points + i]), tile.On[i]);
+                ground[cell] = Kind(under.Kind(column, row, wander[i], wander[Craters.Points + i]), tile.On[i], world.Icy);
             }
             progress?.Report(.05f + .9f * Interlocked.Increment(ref done) / tiles);
             return room;
@@ -159,7 +161,7 @@ public sealed class AirlessGenerator
             {
                 int cell = row * size + column, l = column > 0 ? cell - 1 : cell, r = column < size - 1 ? cell + 1 : cell, u = row > 0 ? cell - size : cell, d = row < size - 1 ? cell + size : cell;
                 float a = (heights[r] - heights[l]) / (r - l), b = (heights[d] - heights[u]) * size / (d - u);
-                if (a * a + b * b > steepest * steepest) ground[cell] = GroundType.Rock;
+                if (a * a + b * b > steepest * steepest) ground[cell] = world.Icy ? GroundType.Ice : GroundType.Rock;
             }
         });
         progress?.Report(1f);
@@ -168,7 +170,7 @@ public sealed class AirlessGenerator
 
     /// Smooth noise with features of one length, in metres, fixed to the planet. Places are too many metres from its centre for a float, so whole features are counted as integers.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private static void AddNoise(Craters.Tile tile, double length, int seed, float[]? by, float strength, float[] to, int start)
+    internal static void AddNoise(Craters.Tile tile, double length, int seed, float[]? by, float strength, float[] to, int start)
     {
         double x = tile.X / length, y = tile.Y / length, z = tile.Z / length, fx = Math.Floor(x), fy = Math.Floor(y), fz = Math.Floor(z);
         I ix = Vector256.Create((int)fx), iy = Vector256.Create((int)fy), iz = Vector256.Create((int)fz);
