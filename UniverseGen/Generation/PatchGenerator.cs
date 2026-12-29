@@ -62,6 +62,8 @@ public sealed partial class PatchGenerator
                 work.Route();
                 Did(s, 1);
                 work.Drain();
+                // Water still runs the same way along what's been cut, so there's no need to work that out again.
+                work.Overflow();
                 work.Collect();
                 work.Wear();
                 work.Creep();
@@ -72,6 +74,8 @@ public sealed partial class PatchGenerator
         work!.Route();
         Did(size, 1);
         if (work.Breach()) work.Route();
+        // Bringing the edges back to their shape makes some of the hollows there again.
+        if (work.Overflow()) work.Route();
         work.FillPuddles();
         Did(size, 1);
         work.Route();
@@ -104,6 +108,7 @@ public sealed partial class PatchGenerator
         private readonly byte[] _down;
         private readonly byte[] _hard;          // how hard the rock is
         private readonly bool[] _sea, _outlet;
+        private readonly bool[] _cut;           // where water has cut its way out of a hollow
         private float[]? _stand;                // how high the bigger land's lakes stand, or NaN; or null if there are none
         private readonly int[] _edge;           // the bigger land's cells along each side: top, bottom, left, right
         private int[] _order = [];
@@ -133,6 +138,7 @@ public sealed partial class PatchGenerator
             _held = new bool[count];
             _led = new byte[count];
             _outlet = new bool[count];
+            _cut = new bool[count];
             _state = new byte[count];
             _edge = new int[_size * 4];
             _runoff = new float[Coarse * Coarse];
@@ -556,6 +562,7 @@ public sealed partial class PatchGenerator
                 }
                 float bite = Bite * 1000f * MathF.Sqrt(Math.Max(_flow[cell] - spring, 0f)) / metres;
                 float height = (_rise[cell] + bite * below) / (1f + bite);
+                if (_cut[cell]) height = Math.Min(height, _height[cell]);
                 // No steeper than it can stand, against any lower ground next to it.
                 // A little different everywhere, or slopes come out as flat as cut stone.
                 uint chance = (uint)cell * 2654435761u;
@@ -589,6 +596,59 @@ public sealed partial class PatchGenerator
                     }
                 });
             }
+        }
+
+        /// Whether a hollow between small hills stays a lake: a few do, here and there. The rest have been drained, as what runs out of a lake cuts down through whatever holds it in.
+        private bool Undrained(int cell) => Spot(cell & (_size - 1), cell / _size, _from.Metres * 10, _world.Seed + 171) > .42f;
+
+        /// Cuts ways out of the hollows that aren't lakes in the bigger land, along the way that water runs over from them. Without this, land that's nearly
+        /// flat would be a third lakes, as the small hills on it are steeper than it is. The square's edges can't be cut through, so some beside them stay.
+        public bool Overflow()
+        {
+            bool any = false;
+            var seen = new bool[_height.Length];
+            var open = new bool[_height.Length];
+            var hollow = new List<int>();
+            var way = new List<int>();
+            // From the lowest up, so that whatever they run into has been opened already.
+            for (int i = 0; i < _land; i++)
+            {
+                int first = _order[i];
+                if (seen[first] || _level[first] <= _height[first] + .4f) continue;
+                hollow.Clear();
+                hollow.Add(first);
+                seen[first] = true;
+                int deepest = first;
+                bool known = false;
+                for (int k = 0; k < hollow.Count; k++)
+                {
+                    int cell = hollow[k];
+                    known |= Stands(cell);
+                    if (_height[cell] < _height[deepest] || _height[cell] == _height[deepest] && cell < deepest) deepest = cell;
+                    for (int side = 0; side < CubeGrid.Ways; side++)
+                        if (Next(cell, side) is var n && n >= 0 && !seen[n] && !_sea[n] && _level[n] > _height[n] + .4f) { seen[n] = true; hollow.Add(n); }
+                }
+                if (known || Undrained(deepest)) continue;
+
+                // As far as somewhere lower, or somewhere that has to stay as it is.
+                way.Clear();
+                float to = float.NaN;
+                for (int cell = deepest; float.IsNaN(to) && _down[cell] != PlanetLand.Nowhere;)
+                {
+                    cell += _offsets[_down[cell]];
+                    float its = _sea[cell] ? 0f : open[cell] ? _height[cell] : _level[cell];
+                    if (_sea[cell] || _held[cell] || Stands(cell) || OnEdge(cell) || its < _height[deepest]) to = its;
+                    else way.Add(cell);
+                }
+                if (float.IsNaN(to) || way.Count == 0) continue;
+                float from = Math.Max(_height[deepest], to + way.Count * _metres * 1e-5f), fall = (from - to) / (way.Count + 1);
+                if (from > _level[deepest] - .2f) continue;
+                for (int k = 0; k < way.Count; k++)
+                    if (from - fall * (k + 1) is var bed && bed < _height[way[k]]) { _height[way[k]] = bed; _cut[way[k]] = true; }
+                foreach (int cell in hollow) open[cell] = true;
+                any = true;
+            }
+            return any;
         }
 
         /// Hollows on the edge can't be filled, as the square over the edge wouldn't know how high. So the trickles that run into them sink there,
