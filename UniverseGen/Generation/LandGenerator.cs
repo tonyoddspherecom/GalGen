@@ -72,13 +72,14 @@ public sealed class LandGenerator
     internal const float Bite = 5f;
     /// Metres of rain a year, less what goes straight back into the air, for how wet a place is from 0 to 1.
     internal static float RunoffOf(float rain) => rain * rain * 3.6f;
+    /// How many metres of water a lake loses to the air in a year, by how many kelvin it is there and how wet, from 0 to 1.
+    internal static float Dries(float heat, float rain) => 1.7f * Math.Clamp((heat - 268f) / 32f, .03f, 1.5f) * (1f - .6f * rain);
 
     /// The planet at one size.
     private sealed class Work
     {
         private const int None = -1;
         /// Metres a year that dry off open water, in the warmth of the Earth's tropics.
-        private const float Drying = 1.7f;
         private const float SecondsInYear = 3.156e7f;
         /// The steepest slopes hold at this: metres up for each metre along.
         private const float Steepest = .35f;
@@ -280,7 +281,7 @@ public sealed class LandGenerator
         private float Dries(int cell)
         {
             float heat = _world.Heat(_grid.Direction(cell).Y, Math.Max(_level[cell], 0f));
-            return Drying * Math.Clamp((heat - 268f) / 32f, .03f, 1.5f) * (1f - .6f * _rain[cell] / 255f);
+            return LandGenerator.Dries(heat, _rain[cell] / 255f);
         }
 
         /// Fills hollows too small to matter with mud: a few cells of water each would be all over the place, and most such lakes don't last.
@@ -465,7 +466,11 @@ public sealed class LandGenerator
                         ground[cell] = GroundType.Ice;
                     }
                     else if (_sea[cell]) cover[cell] = (ushort)Math.Max(-height, 1f);
-                    else if (dry[cell]) ground[cell] = GroundType.Dust;     // the salt of a lake that isn't there
+                    else if (dry[cell])
+                    {
+                        // The salt of a lake that isn't there, unless snow lies on it.
+                        if (ground[cell] is not (GroundType.Snow or GroundType.Ice)) ground[cell] = GroundType.Dust;
+                    }
                     else if (Lake(cell))
                     {
                         cover[cell] = (ushort)Math.Max(_level[cell] - height, 1f);

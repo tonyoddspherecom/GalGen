@@ -21,7 +21,7 @@ public sealed class LandPatch
     public float[] Cover { get; }
     /// How much water runs through, as <see cref="PlanetLand.FlowToByte"/> gives it.
     public byte[] Flow { get; }
-    /// Which of eight ways it runs on, as on a <see cref="CubeGrid"/>, which at the edges can be off the patch; or <see cref="PlanetLand.Nowhere"/> for sea, and where a trickle sinks into a hollow on the edge.
+    /// Which of eight ways it runs on, as on a <see cref="CubeGrid"/>, which at the edges can be off the patch; or <see cref="PlanetLand.Nowhere"/> for sea, where a trickle sinks into a hollow on the edge, and where water dries up: lakes that nothing runs out of, and the lowest places of dry hollows.
     public byte[] Downstream { get; }
     public GroundType[] Ground { get; }
     public bool[] Sea { get; }

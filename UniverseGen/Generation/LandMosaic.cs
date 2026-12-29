@@ -66,7 +66,7 @@ internal sealed class LandMosaic : ILand
 
     public (double X, double Y, double Z) Where(int cell) => Patch(cell).Direction(cell & _mask);
     public float Height(int cell) => Patch(cell).Uncut[cell & _mask];
-    public float Ice(int cell) => Patch(cell) is var p && p.Ground[cell & _mask] == GroundType.Ice && !p.Sea[cell & _mask] ? p.Cover[cell & _mask] : 0f;
+    public float Ice(int cell) => Patch(cell) is var p && p.Ground[cell & _mask] == GroundType.Ice && !p.Sea[cell & _mask] ? Math.Max(p.Heights[cell & _mask] + p.Cover[cell & _mask] - p.Uncut[cell & _mask], .01f) : 0f;
     /// Rivers are water too, but they lie in beds cut below the land.
     public float Lake(int cell)
     {

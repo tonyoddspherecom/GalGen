@@ -117,6 +117,8 @@ public sealed partial class PatchGenerator
                     _reaches.Add(new Reach((float)c0, (float)r0, (float)c1, (float)r1, h0 + (h1 - h0) * s, h0 + (h1 - h0) * e, flow) { Turn = turn, ToTurn = toTurn, Gentle = Gentle(cell) });
                 }
             }
+            foreach (int cell in under)
+                if (Stops(cell) && Inside(cell, out double column, out double row)) _stops.Add((int)Math.Round(row) * _size + (int)Math.Round(column));
             Lower(wide);
 
             // By which way it's going a width and a half back, and the same on.

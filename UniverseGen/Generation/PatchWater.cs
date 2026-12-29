@@ -76,6 +76,7 @@ public sealed partial class PatchGenerator
                 }
             for (int cell = 0; cell < _outlet.Length; cell += cell >= _size && cell < _outlet.Length - _size && (cell & (_size - 1)) == 0 ? _size - 1 : 1)
                 if (_outlet[cell] && !_sea[cell]) Begin(cell, float.MinValue);
+            for (int cell = 0; _shut != null && cell < _shut.Length; cell++) if (_shut[cell]) Begin(cell, float.MinValue);
             // Every point with water beside one without.
             void Edge()
             {
@@ -193,7 +194,7 @@ public sealed partial class PatchGenerator
                 {
                     int cell = at + i;
                     if (_sea[cell]) { _down[cell] = PlanetLand.Nowhere; continue; }
-                    if (_outlet[cell] || _led[cell] != PlanetLand.Nowhere || float.IsPositiveInfinity(_level[cell])) { PointOne(cell); continue; }
+                    if (_outlet[cell] || Shut(cell) || _led[cell] != PlanetLand.Nowhere || float.IsPositiveInfinity(_level[cell])) { PointOne(cell); continue; }
                     _down[cell] = (byte)down[i];
                     _state[cell] = (byte)lower[i];
                 }
@@ -206,6 +207,7 @@ public sealed partial class PatchGenerator
         {
             _down[cell] = PlanetLand.Nowhere;
             if (_sea[cell]) return;
+            bool shut = Shut(cell);
             float level = _level[cell], steepest = 0f;
             byte lower = 0;
             for (int way = 0; way < CubeGrid.Ways; way++)
@@ -213,7 +215,7 @@ public sealed partial class PatchGenerator
                 int next = Next(cell, way);
                 if (next < 0) continue;
                 if (!_sea[next] && Before(next, cell)) lower++;
-                if (float.IsPositiveInfinity(level) || _outlet[cell] && !_sea[next]) continue;
+                if (float.IsPositiveInfinity(level) || (shut || _outlet[cell]) && !_sea[next]) continue;
                 uint chance = ((uint)cell * 8u + (uint)way) * 2654435761u;
                 chance = (chance ^ chance >> 15) * 0x2c1b3c6du;
                 float drop = (level - _level[next]) * ((way & 1) == 0 ? 1f : .7071f) * (.6f + (chance >> 24) * .0031f);
