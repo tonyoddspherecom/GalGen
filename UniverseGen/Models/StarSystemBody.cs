@@ -38,6 +38,9 @@ public sealed class StarSystemBody
     /// Whether the orbit falls within the parent star's habitable zone.
     public bool          InHabitableZone { get; }
 
+    /// The settings it was made from, if it's someone's own rather than a galaxy's. They say all there is to know about its surface.
+    internal PlanetParams? Own       { get; init; }
+
     internal StarSystemBody(
         string name, BodyType type, AtmosphereType atmosphere, SurfaceType surface,
         float orbitAu, float massEarth, float radiusEarth,

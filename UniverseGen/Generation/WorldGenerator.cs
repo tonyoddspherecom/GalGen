@@ -53,10 +53,88 @@ public sealed class WorldGenerator
             planet.OrbitAu, mass, radius, warmth * .95f, radius * density, 0, false, planet.InHabitableZone);
     }
 
+    internal const float EarthRadiusKm = 6371f;
+
+    /// <summary>
+    /// What makes one planet's surface different from another's, beyond what its system says about it. It's all from its seed, except where someone chose
+    /// it themselves (<see cref="StarSystemBody.Own"/>).
+    /// </summary>
+    /// <param name="Seed">Where all its noise starts.</param>
+    /// <param name="Sea">How much of it is sea: nothing, or at least <see cref="SmallestSea"/>.</param>
+    /// <param name="Craters">How thick with craters it is, from 0 to 1.</param>
+    /// <param name="Mountains">How strongly plates push mountains up, from 0 to 1.</param>
+    /// <param name="Rng">The seed after all that, for its plates.</param>
+    internal readonly record struct Traits(int Seed, RockType Rock, float Sea, float Craters, float Mountains, float Volcanoes, float Cracks, ulong Rng)
+    {
+        /// Less of it than this, and there's none.
+        public const float SmallestSea = .02f;
+
+        public static Traits Of(StarSystemBody planet) => Of(planet, planet.Own?.Seed ?? WorldGenerator.Seed(planet));
+
+        /// Those that a planet would have with another seed.
+        public static Traits Of(StarSystemBody planet, ulong rng)
+        {
+            PlanetParams? own = planet.Own;
+            float Roll() => (Next(ref rng) >> 40) / (float)(1 << 24);
+            int seed = (int)Next(ref rng);
+
+            float rock = Roll(), sea = Roll();
+            RockType made = planet.Type switch
+            {
+                BodyType.Lava => rock < .75f ? RockType.Basalt : RockType.Sulphur,
+                BodyType.Frozen => rock < .4f ? RockType.Tholins : rock < .7f ? RockType.Carbon : RockType.Silicate,
+                BodyType.Airless => rock < .5f ? RockType.Silicate : rock < .8f ? RockType.Basalt : RockType.Carbon,
+                BodyType.Desert => rock < .45f ? RockType.IronOxide : rock < .9f ? RockType.Silicate : RockType.Sulphur,
+                _ => rock < .6f ? RockType.Silicate : rock < .8f ? RockType.IronOxide : RockType.Basalt,
+            };
+
+            // Water needs air over it, and to be neither frozen all through nor boiled away.
+            bool wet = planet.Atmosphere != AtmosphereType.None && planet.TemperatureK is > 235f and < 390f;
+            float share = planet.Type switch
+            {
+                BodyType.Lava => .05f + .25f * sea,
+                BodyType.OceanWorld => .84f + .15f * sea,
+                BodyType.Terrestrial when wet => planet.Atmosphere == AtmosphereType.Thin ? .3f * sea : .4f + .4f * sea,
+                BodyType.Desert when planet.Atmosphere == AtmosphereType.Breathable && wet => .03f + .09f * sea,
+                _ => 0f,
+            };
+
+            float cratering = Roll();
+            float craters = (planet.Type, planet.Surface, planet.Atmosphere) switch
+            {
+                (BodyType.Airless, _, _) => 1f,
+                (BodyType.Lava, _, _) => 0f,
+                (BodyType.Frozen, _, _) => .3f + .5f * cratering,
+                (_, SurfaceType.Cratered, AtmosphereType.None or AtmosphereType.Thin) => .9f,
+                (_, SurfaceType.Cratered, _) => .35f,
+                (_, _, AtmosphereType.None) => .6f,
+                (_, _, AtmosphereType.Thin) => .3f,
+                _ => 0f,
+            };
+            float mountains = planet.Type is BodyType.Airless or BodyType.Frozen ? 0f : planet.Surface switch
+            {
+                SurfaceType.Mountainous => 1f,
+                SurfaceType.Cratered => .15f,
+                SurfaceType.Flat => .45f,
+                _ => .75f,
+            };
+            float fiery = Roll();
+            float volcanoes = planet.Type switch
+            {
+                BodyType.Lava => 1f,
+                BodyType.Terrestrial or BodyType.Desert or BodyType.OceanWorld => .15f + .35f * fiery,
+                _ => 0f,
+            };
+            float cracks = planet.Type == BodyType.Frozen ? Roll() : 0f;
+            // Everything is rolled for either way, so that choosing one thing leaves the rest as it was.
+            if (own != null) (made, share, craters, mountains) = (own.Rock, own.Sea, own.Craters, own.Mountains);
+            return new(seed, made, share < SmallestSea ? 0f : share, craters, mountains, volcanoes, cracks, rng);
+        }
+    }
+
     /// One planet, with what's worked out for the whole of it.
     internal sealed class World
     {
-        private const float EarthRadiusKm = 6371f;
         /// Samples along the faces of the coarse globe that sea level and climate are worked out on.
         private const int Coarse = 48;
 
@@ -97,70 +175,24 @@ public sealed class WorldGenerator
         /// The share of a dry world's craters that are from before its rivers ran dry: the oldest.
         internal const float OldCraters = .5f;
 
+        /// The highest or deepest a place on the coarse globe may be, in metres. Finer land has peaks half as high again, and heights are kept in 16 bits.
+        private const float Highest = 20_000f;
+
         /// <param name="past">A world with air but no seas, as it was long ago when it had some: the same land, but warmer, with water in the lowest of it.</param>
         public World(StarSystemBody planet, bool past = false)
         {
-            (_planet, _past, _temperature) = (planet, past, planet.TemperatureK);
-            ulong rng = WorldGenerator.Seed(planet);
+            (_planet, _temperature) = (planet, planet.TemperatureK);
+            Traits traits = Traits.Of(planet);
+            (_seed, _rock, _seaShare, _craters, _mountains, _volcanoes, _cracks, ulong rng) = traits;
             float Roll() => (Next(ref rng) >> 40) / (float)(1 << 24);
             float Between(float low, float high) => low + (high - low) * Roll();
-            _seed = (int)Next(ref rng);
-            _radiusKm = planet.RadiusEarth * EarthRadiusKm;
+            _radiusKm = planet.Own?.RadiusKm ?? planet.RadiusEarth * EarthRadiusKm;
             _air = planet.Atmosphere != AtmosphereType.None;
-            _plants = planet.Atmosphere == AtmosphereType.Breathable;
             // Mountains stand higher where gravity is weaker, though not without end on a small world.
             _relief = Math.Min(Math.Clamp(8500f / Math.Max(planet.GravitySurface, .05f), 3000f, 24000f), _radiusKm * 7f);
 
-            float rock = Roll(), sea = Roll();
-            _rock = planet.Type switch
-            {
-                BodyType.Lava => rock < .75f ? RockType.Basalt : RockType.Sulphur,
-                BodyType.Frozen => rock < .4f ? RockType.Tholins : rock < .7f ? RockType.Carbon : RockType.Silicate,
-                BodyType.Airless => rock < .5f ? RockType.Silicate : rock < .8f ? RockType.Basalt : RockType.Carbon,
-                BodyType.Desert => rock < .45f ? RockType.IronOxide : rock < .9f ? RockType.Silicate : RockType.Sulphur,
-                _ => rock < .6f ? RockType.Silicate : rock < .8f ? RockType.IronOxide : RockType.Basalt,
-            };
-
-            // Water needs air over it, and to be neither frozen all through nor boiled away.
-            bool wet = _air && planet.TemperatureK is > 235f and < 390f;
-            _seaShare = planet.Type switch
-            {
-                BodyType.Lava => .05f + .25f * sea,
-                BodyType.OceanWorld => .84f + .15f * sea,
-                BodyType.Terrestrial when wet => planet.Atmosphere == AtmosphereType.Thin ? .3f * sea : .4f + .4f * sea,
-                BodyType.Desert when _plants && wet => .03f + .09f * sea,
-                _ => 0f,
-            };
-            _sea = _seaShare < .02f ? SeaType.None : planet.Type == BodyType.Lava ? SeaType.Lava : SeaType.Water;
-            if (_sea == SeaType.None) _seaShare = 0f;
-
-            float cratering = Roll();
-            _craters = (planet.Type, planet.Surface, planet.Atmosphere) switch
-            {
-                (BodyType.Airless, _, _) => 1f,
-                (BodyType.Lava, _, _) => 0f,
-                (BodyType.Frozen, _, _) => .3f + .5f * cratering,
-                (_, SurfaceType.Cratered, AtmosphereType.None or AtmosphereType.Thin) => .9f,
-                (_, SurfaceType.Cratered, _) => .35f,
-                (_, _, AtmosphereType.None) => .6f,
-                (_, _, AtmosphereType.Thin) => .3f,
-                _ => 0f,
-            };
-            _mountains = planet.Type is BodyType.Airless or BodyType.Frozen ? 0f : planet.Surface switch
-            {
-                SurfaceType.Mountainous => 1f,
-                SurfaceType.Cratered => .15f,
-                SurfaceType.Flat => .45f,
-                _ => .75f,
-            };
-            float fiery = Roll();
-            _volcanoes = planet.Type switch
-            {
-                BodyType.Lava => 1f,
-                BodyType.Terrestrial or BodyType.Desert or BodyType.OceanWorld => .15f + .35f * fiery,
-                _ => 0f,
-            };
-            _cracks = planet.Type == BodyType.Frozen ? Roll() : 0f;
+            _sea = _seaShare == 0f ? SeaType.None : planet.Type == BodyType.Lava ? SeaType.Lava : SeaType.Water;
+            _plants = planet.Atmosphere == AtmosphereType.Breathable && _sea == SeaType.Water;
             _step = _sea == SeaType.Water ? .5f : _mountains > 0f ? .22f : .1f;
             _poles = planet.TemperatureK / 288f * planet.Atmosphere switch
             {
@@ -194,12 +226,21 @@ public sealed class WorldGenerator
 
             // Sea level is wherever puts the right share of the planet under it.
             _shore = Percentile(Globe(s => s.Crust), _sea == SeaType.Water ? _seaShare : .45f);
-            float[] heights = Globe(s => s.Height);
-            _level = Percentile(heights, _sea != SeaType.None ? _seaShare : .5f);
-            for (int i = 0; i < heights.Length; i++) heights[i] -= _level;
+            float[] heights;
+            while (true)
+            {
+                heights = Globe(s => s.Height);
+                _level = Percentile(heights, _sea != SeaType.None ? _seaShare : .5f);
+                for (int i = 0; i < heights.Length; i++) heights[i] -= _level;
+                float most = Math.Max(heights.Max(), -heights.Min());
+                if (most <= Highest) break;
+                // Weak gravity lets everything stand higher than can be written down, so all of it's brought down alike.
+                _relief *= .95f * Highest / most;
+            }
             if (past)
             {
-                for (int i = 0; i < heights.Length; i++) heights[i] += _level;
+                _past = true;
+                heights = Globe(s => s.Height);
                 (_sea, _seaShare, _poles) = (SeaType.Water, Between(.25f, .45f), 50f);
                 _level = Percentile(heights, _seaShare);
                 for (int i = 0; i < heights.Length; i++) heights[i] -= _level;
@@ -704,7 +745,7 @@ public sealed class WorldGenerator
     }
 
     /// From the planet's orbit and mass, as its moons are, but not in step with them.
-    private static ulong Seed(StarSystemBody planet) =>
+    internal static ulong Seed(StarSystemBody planet) =>
         (uint)BitConverter.SingleToInt32Bits(planet.OrbitAu) * 0x9e3779b97f4a7c15UL
         ^ (uint)BitConverter.SingleToInt32Bits(planet.MassEarth) * 0x517cc1b727220a95UL ^ 0x5ca1ab1e0ddba11UL;
 }

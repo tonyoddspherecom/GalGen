@@ -74,7 +74,7 @@ internal sealed class GalaxyMath
     public const float Empty = 1e-5f;
     /// Bumped whenever a change to the maths would give a different galaxy from the same params, so
     /// anything that caches generated data (a server, a client's disk cache) knows to throw it away.
-    public const int AlgorithmVersion = 3;
+    public const int AlgorithmVersion = 4;
 
     private const float Pi = MathF.PI;
 

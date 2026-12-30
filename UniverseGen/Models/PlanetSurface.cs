@@ -7,7 +7,7 @@ public enum GroundType : byte
     Dust,       // loose fine regolith, or ash
     Sand,       // dunes and dry plains
     Soil,       // earth with nothing growing on it
-    Grass,      // only where there's air to breathe, as is Forest
+    Grass,      // only where there's air to breathe and a sea of water, as is Forest
     Forest,
     Snow,
     Ice,        // on land, a sheet of it; below sea level, a frozen sea
