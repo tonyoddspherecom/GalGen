@@ -74,11 +74,20 @@ internal sealed class Dunes(WorldGenerator.World world)
 
     // ── wind ──────────────────────────────────────────────────────────────────
 
-    /// The way the wind blows at a place, along the ground, and across that. Easterlies in the tropics, westerlies beyond them and easterlies again by the poles, as where rain falls, but not steady.
+    /// Which way the wind mostly blows where the sine of the latitude is so much. Easterlies in the tropics, westerlies beyond them, from 30 degrees, and weaker easterlies again by the poles, from 60.
+    /// The easterlies blow towards the equator too, and the westerlies towards the poles.
+    internal static (float ToEast, float ToNorth) Prevailing(float sine)
+    {
+        float s = Math.Clamp(sine, -1f, 1f), c = MathF.Sqrt(1f - s * s), a = MathF.Abs(s);
+        // Of three times and six times the latitude, from the equator.
+        float cos3 = 4f * c * c * c - 3f * c, sin6 = 2f * (3f * a - 4f * a * a * a) * cos3;
+        return (a < .5f ? -cos3 : a < .8660254f ? -sin6 : -.5f * sin6, s < 0f ? .6f * sin6 : -.6f * sin6);
+    }
+
+    /// The way the wind blows at a place, along the ground, and across that. It's where the wind mostly blows, as where rain falls, but not steady.
     private (Vector3 On, Vector3 Across) Wind(Vector3 up)
     {
-        float s = up.Y, c = MathF.Sqrt(Math.Max(1f - s * s, 0f)), sin3 = 3f * s - 4f * s * s * s, cos3 = 4f * c * c * c - 3f * c;
-        float toEast = -cos3, toNorth = -1.2f * sin3 * cos3;
+        var (toEast, toNorth) = Prevailing(up.Y);
         Vector3 east = Vector3.Normalize(new Vector3(up.Z, 0f, -up.X) + new Vector3(1e-5f, 0f, 0f)), north = Vector3.Cross(up, east);
         Vector3 on = Vector3.Normalize(east * (toEast + 1.5f * Noise(up, 9f, 311)) + north * (toNorth + 1.5f * Noise(up, 9f, 312)));
         return (on, Vector3.Cross(up, on));

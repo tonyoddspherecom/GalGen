@@ -17,6 +17,8 @@ public sealed partial class PatchGenerator
             public float ToTurn { get; init; }
             /// From 0 where it's too steep to wander to 1 on flat ground.
             public float Gentle { get; init; }
+            /// How high the lake stands that it has just run out of, if it has.
+            public float Lake { get; init; }
 
             /// How far a place is from it on the ground, how high the river is at the nearest part of it and how sharply it turns there, and how far away the place is, less than 0 if to the left.
             public (float Away, float Height, float Turn, float Side) At(float column, float row, (float Across, float Lean, float Down) shape)
@@ -114,7 +116,7 @@ public sealed partial class PatchGenerator
                     var (c1, r1) = i + 1 < way.Length ? Round(cell, i + 1) : Runs(next) ? Round(next, 0) : Walk(cell, i, 1);
                     float s = i / (float)way.Length, e = (i + 1f) / way.Length;
                     float turn = Turn(cell, i, half), toTurn = i + 1 < way.Length ? Turn(cell, i + 1, half) : Runs(next) ? Turn(next, 0, half) : turn;
-                    _reaches.Add(new Reach((float)c0, (float)r0, (float)c1, (float)r1, h0 + (h1 - h0) * s, h0 + (h1 - h0) * e, flow) { Turn = turn, ToTurn = toTurn, Gentle = Gentle(cell) });
+                    _reaches.Add(new Reach((float)c0, (float)r0, (float)c1, (float)r1, h0 + (h1 - h0) * s, h0 + (h1 - h0) * e, flow) { Turn = turn, ToTurn = toTurn, Gentle = Gentle(cell), Lake = Out(cell) });
                 }
             }
             foreach (int cell in under)
@@ -158,6 +160,14 @@ public sealed partial class PatchGenerator
 
             // Through a lake a river goes along the top. Along the bottom, it would cut the shores down to there.
             float Top(int cell) => _from.Lake(cell) is var lake && lake > _from.Height(cell) ? lake : _from.Height(cell);
+
+            // The lake that a river is in, or was in a little way back.
+            float Out(int cell)
+            {
+                float lake = float.MinValue;
+                for (int k = 0; k < 4 && cell >= 0; k++, cell = Upstream(cell)) if (_from.Lake(cell) is var its && its > lake) lake = its;
+                return lake;
+            }
 
             int ToEnd(int cell)
             {
@@ -362,7 +372,12 @@ public sealed partial class PatchGenerator
             {
                 var (bed, flat, _) = Sizes(_reaches[i]);
                 int index = i + 1;
-                Near(_reaches[i], flat + wide, (at, away) => { if (which[at] == 0 || away - bed < near[at]) (near[at], which[at]) = (away - bed, index); });
+                Near(_reaches[i], flat + wide, (at, away) =>
+                {
+                    away -= bed;
+                    // Where two beds meet, it's the bigger river's.
+                    if (which[at] == 0 || (away <= 0f && near[at] <= 0f && _reaches[which[at] - 1].Flow is var other && other != _reaches[index - 1].Flow ? _reaches[index - 1].Flow > other : away < near[at])) (near[at], which[at]) = (away, index);
+                });
             }
             Parallel.For(0, _size, Limit, row =>
             {
@@ -372,7 +387,7 @@ public sealed partial class PatchGenerator
                     if (which[at] == 0) continue;
                     Reach reach = _reaches[which[at] - 1];
                     var (bed, flat, plain) = Sizes(reach);
-                    float past = near[at], height = reach.At(column, row, _shape).Height;
+                    float past = near[at], level = reach.At(column, row, _shape).Height, height = level;
                     if (past > 0f)
                     {
                         height += Math.Min(past * _metres / Math.Max(Width(reach.Flow), _metres), 1f) * (.3f + .35f * Depth(reach.Flow)) * plain;
@@ -381,9 +396,68 @@ public sealed partial class PatchGenerator
                     }
                     if (_rise[at] > height) _rise[at] = height;
                     else if (near[at] > 0f) continue;
-                    if (past <= 0f) _held[at] = true;
+                    if (past > 0f) continue;
+                    _held[at] = true;
+                    _height[at] = level;        // for Banks
+                    // A lake ends where a river goes by below it. Its own river runs out over its edge.
+                    if (_stand != null && _stand[at] > level + 1f && reach.Lake < _stand[at] - 1f) (_stand[at], _bank![at]) = (float.MinValue, true);
                 }
             });
+        }
+
+        /// Builds the ground round lakes up to where it holds them in, as valleys have been cut since. Away from there it can wear down, but no more steeply than most ground stands.
+        private void Banks()
+        {
+            if (_stand == null || _bank is not { } bank) return;
+            _bank = null;
+            float along = .4f * _steeper * _metres;
+            // Where it's been built up, for now.
+            float[] built = _level;
+            Array.Fill(built, float.MinValue);
+            bool Drowned(int cell) => !bank[cell] && _rise[cell] < _stand[cell];
+            void Build(int cell, float height)
+            {
+                if (_rise[cell] >= height) return;
+                if (_rise[cell] < height - along) built[cell] = height;
+                _rise[cell] = height;
+            }
+            for (int cell = 0; cell < _stand.Length; cell++)
+            {
+                if (!_held[cell] || !bank[cell] || _stand[cell] != float.MinValue) continue;
+                for (int way = 0; way < CubeGrid.Ways; way++) if (Next(cell, way) is var n && n >= 0 && Drowned(n)) (bank[n], _held[n]) = (true, false);
+            }
+            for (int cell = 0; cell < _stand.Length; cell++) if (bank[cell]) Build(cell, _stand[cell]);
+            // The ground right beside a lake is at least as high as it is. Where the bigger land is bent the most, its shore can be narrower than from one point to the next.
+            for (int cell = 0; cell < _stand.Length; cell++)
+                if (Drowned(cell))
+                    for (int way = 0; way < CubeGrid.Ways; way++)
+                        if (Next(cell, way) is var n && n >= 0 && (bank[n] || _rise[n] >= _stand[n]) && _stand[n] < _stand[cell])
+                        {
+                            (_stand[n], bank[n]) = (_stand[cell], true);
+                            Build(n, _stand[cell]);
+                        }
+            // What's built up has sloping sides, under water too, or it would be a wall.
+            Fall(built, along, null);
+            for (int cell = 0; cell < built.Length; cell++) if (_rise[cell] < built[cell]) _rise[cell] = Math.Max(_rise[cell], _held[cell] ? Math.Min(built[cell], _height[cell]) : built[cell]);
+            Fall(_stand, along, _rise);
+        }
+
+        /// Has heights spread to the points round them, falling so much for each. No higher than some others, if there are any, and those already higher stay as they are.
+        private void Fall(float[] heights, float along, float[]? most)
+        {
+            for (int back = 0; back < 2; back++)
+                for (int k = 0; k < heights.Length; k++)
+                {
+                    int cell = back == 0 ? k : heights.Length - 1 - k;
+                    float height = heights[cell];
+                    if (most != null && most[cell] < height) continue;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        int way = back == 0 ? 4 + i : i;
+                        if (Next(cell, way) is var n && n >= 0) height = Math.Max(height, heights[n] - ((way & 1) == 0 ? along : along * 1.4142f));
+                    }
+                    heights[cell] = most == null ? height : Math.Min(height, most[cell]);
+                }
         }
 
         /// Everywhere within so many points of a reach, and how far away it is.
@@ -399,7 +473,8 @@ public sealed partial class PatchGenerator
         }
 
         /// Marks the way that water takes along the rivers, point by point, and where they cross the square's edges.
-        /// Later reaches are further down, so going over marks already made can never lead water in a circle.
+        /// Later reaches are further down, so going over marks already made can never lead water in a circle. Where a stream comes across a much bigger river, it joins it:
+        /// the river would run off along the stream's course otherwise, and stand behind its higher ground.
         private void Lead(List<(int Cell, bool In)> gates)
         {
             Array.Fill(_led, PlanetLand.Nowhere);
@@ -407,6 +482,7 @@ public sealed partial class PatchGenerator
             var corners = new Dictionary<int, float>();
             foreach (Reach reach in _reaches)
             {
+                bool Joins(int cell) => _led[cell] != PlanetLand.Nowhere && _full.TryGetValue(cell, out float its) && its > reach.Flow * 1.5f;
                 int c = (int)MathF.Round(reach.Column), r = (int)MathF.Round(reach.Row), toC = (int)MathF.Round(reach.ToColumn), toR = (int)MathF.Round(reach.ToRow);
                 while (c != toC || r != toR)
                 {
@@ -417,6 +493,9 @@ public sealed partial class PatchGenerator
                     int cell = r * _size + c, next = (r + sr) * _size + c + sc;
                     byte way = 0;
                     while (CubeGrid.Across[way] != sc || CubeGrid.Down[way] != sr) way++;
+                    c += sc;
+                    r += sr;
+                    if (from && Joins(cell)) continue;
                     if (from) _full[cell] = Math.Max(_full.GetValueOrDefault(cell), reach.Flow);
                     if (from && to)
                     {
@@ -436,12 +515,7 @@ public sealed partial class PatchGenerator
                         crossings[cell] = (false, reach.Flow);
                         _off[cell] = way;
                     }
-                    else if (to)
-                    {
-                        crossings[next] = (true, reach.Flow);
-                    }
-                    c += sc;
-                    r += sr;
+                    else if (to && !Joins(next)) crossings[next] = (true, reach.Flow);
                 }
             }
             // A river that leaves one bigger square for another and comes back could still meet itself.
@@ -478,18 +552,38 @@ public sealed partial class PatchGenerator
                     int next = cell + _offsets[_led[cell]];
                     if (!_sea[cell] && !_sea[next] && !OnEdge(next) && !Stands(next))
                     {
-                        float bed = Math.Max(Surface(cell) - _metres * 1e-5f, .02f);
+                        float bed = Math.Max(Surface(cell) - _metres * 1e-5f, Floor(next));
                         if (bed < _height[next])
                         {
                             _height[next] = bed;
                             for (int way = 0; way < CubeGrid.Ways; way++)
-                                if (Next(next, way) is var n && n >= 0 && !OnEdge(n) && !_sea[n] && !Stands(n) && _led[n] == PlanetLand.Nowhere) _height[n] = Math.Min(_height[n], bed + _metres * .5f);
+                                if (Next(next, way) is var n && n >= 0 && !OnEdge(n) && !_sea[n] && !Stands(n) && _led[n] == PlanetLand.Nowhere) _height[n] = Math.Min(_height[n], Math.Max(bed + _metres * .5f, Floor(n)));
                         }
                     }
                     cell = next;
                     if (--above[cell] != 0) break;
                 }
             }
+        }
+
+        /// Lets rivers off their courses where they'd stand well above the ground beside them. Whether any do.
+        public bool Spill()
+        {
+            float most = .5f + _metres * .005f;
+            bool Spills(int cell)
+            {
+                if (_led[cell] == PlanetLand.Nowhere || Stands(cell) || OnEdge(cell)) return false;
+                // Out of a pool anywhere, and otherwise only over a cliff that it runs along the top of.
+                float drop = _level[cell] > _height[cell] + .4f ? most : Math.Max(most + 1.5f * _metres, 3f * (_level[cell] - _level[cell + _offsets[_led[cell]]]));
+                for (int way = 0; way < CubeGrid.Ways; way++) if (Next(cell, way) is var n && n >= 0 && _level[n] < _level[cell] - drop) return true;
+                return false;
+            }
+            var spills = new List<int>();
+            for (int cell = 0; cell < _led.Length; cell++)
+                // The last such place in each pool along it.
+                if (Spills(cell) && cell + _offsets[_led[cell]] is var next && !(_level[next] > _level[cell] - .1f && Spills(next))) spills.Add(cell);
+            foreach (int cell in spills) _led[cell] = PlanetLand.Nowhere;
+            return spills.Count > 0;
         }
 
         /// Makes a place where a river crosses the edge, with no other way out beside it.
@@ -526,6 +620,7 @@ public sealed partial class PatchGenerator
                 if (half < .5f || water[cell] != 0f) continue;
                 int column = cell & (_size - 1), row = cell / _size, reach = (int)MathF.Ceiling(half * 1.7f);
                 float depth = Depth(_flow[cell]), top = _level[cell] - (Lake(cell) ? 0f : .15f * depth);
+                if (_stand != null) top = Math.Max(top, _stand[cell]);
                 for (int r = Math.Max(row - reach, 0); r <= Math.Min(row + reach, _size - 1); r++)
                     for (int c = Math.Max(column - reach, 0); c <= Math.Min(column + reach, _size - 1); c++)
                     {
@@ -535,10 +630,11 @@ public sealed partial class PatchGenerator
                         float away = MathF.Sqrt((r - row) * (r - row) + (c - column) * (c - column)) / half;
                         if (away <= 1f)
                         {
-                            float bed = top - depth * (1f - away * away * .85f);
+                            // Not above lower ground beside it.
+                            float its = Math.Min(top, _level[at]), bed = its - depth * (1f - away * away * .85f);
                             if (_height[at] <= bed) continue;
                             _height[at] = bed;
-                            water[at] = Math.Max(water[at], top - bed);
+                            water[at] = Math.Max(water[at], its - bed);
                         }
                         // The banks slope up from it.
                         else if (away < 1.7f && water[at] == 0f) _height[at] = Math.Min(_height[at], top + .1f + (away - 1f) * half * _metres * .45f);
@@ -574,9 +670,10 @@ public sealed partial class PatchGenerator
                     Reach reach = _reaches[which[at] - 1];
                     var (_, level, turn, side) = reach.At(column, row, _shape);
                     float width = Width(reach.Flow), half = width / 2f / _metres, depth = Depth(reach.Flow), away = near[at];
+                    // Down with the ground, where that's lower than the bigger land has the river: it would be left standing on a wall. But not below what holds a lake in.
+                    if (away <= 1f) level = Math.Min(level, _level[at]);
                     float top = level - .15f * depth;
-                    // Down with the ground, where that has worn lower.
-                    if (_held[at]) top -= Math.Max(_rise[at] - _level[at] - _metres * .5f, 0f);
+                    if (_stand != null) top = Math.Max(top, _stand[at]);
                     if (Lake(at) && (_level[at] > top + .5f || Stands(at))) continue;
                     // Which side of the middle this is: 1 at the bank on the inside of the bend, and -1 at the one on the outside.
                     float inner = Math.Clamp(side / half, -1.7f, 1.7f) * MathF.Sign(turn);
@@ -598,6 +695,29 @@ public sealed partial class PatchGenerator
                     }
                 }
             });
+        }
+
+        /// Rivers lie a little lower than their banks, and lakes don't. Has the water slope evenly from one to the other, and not step down.
+        private void Slope(float[] water, bool[] lakes, float[] uncut)
+        {
+            float least = Math.Min(.02f * _metres, .2f);
+            // The highest first.
+            var heap = new Heap(1 << 12);
+            void Reach(int cell, float top)
+            {
+                for (int way = 0; way < CubeGrid.Ways; way++)
+                {
+                    int next = Next(cell, way);
+                    if (next < 0 || _sea[next] || lakes[next]) continue;
+                    // No higher than the ground that the bed was cut in holds it.
+                    float its = Math.Min(top - ((way & 1) == 0 ? least : least * 1.4142f), Math.Min(_level[next], uncut[next] + .3f)), deep = its - _height[next];
+                    if (deep <= .03f || deep <= water[next] + .01f) continue;
+                    water[next] = deep;
+                    heap.Push(-its, next);
+                }
+            }
+            for (int cell = 0; cell < lakes.Length; cell++) if (lakes[cell]) Reach(cell, _level[cell]);
+            while (heap.Count > 0) if (heap.Pop() is var cell) Reach(cell, _height[cell] + water[cell]);
         }
 
         private static float Ease(float t)

@@ -59,6 +59,7 @@ public sealed partial class PatchGenerator
         /// Water ends in the bigger land's lakes that dry up, and where its rivers stop.
         private void ShutLakes()
         {
+            for (int cell = 0; _shut != null && cell < _shut.Length; cell++) if (_shut[cell] && !Stands(cell)) _shut[cell] = false;
             foreach (int stop in _stops)
             {
                 // At the bottom of the hollow, which can be to one side of it here.
@@ -71,7 +72,7 @@ public sealed partial class PatchGenerator
                 if (!_sea[cell]) Shuts(cell);
             }
             for (int cell = 0; _shut != null && cell < _shut.Length; cell++)
-                if (_shut[cell] && (_sea[cell] || _led[cell] != PlanetLand.Nowhere || _off.ContainsKey(cell) || _stand != null && !float.IsNaN(_stand[cell]) && !Stands(cell))) _shut[cell] = false;
+                if (_shut[cell] && (_sea[cell] || _led[cell] != PlanetLand.Nowhere || _off.ContainsKey(cell))) _shut[cell] = false;
         }
 
         /// Dries up the lakes in hollows of this land that lose more to the air than runs into them. Whether there were any.

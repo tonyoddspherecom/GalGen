@@ -81,6 +81,7 @@ public sealed partial class PatchGenerator
         work.FillPuddles();
         Did(size, 1);
         work.Route();
+        for (int round = 0; round < 6 && work.Spill(); round++) work.Route();
         work.Collect();
         for (int round = 0; round < 2 && work.Dry(); round++)
         {
@@ -117,7 +118,10 @@ public sealed partial class PatchGenerator
         private readonly byte[] _hard;          // how hard the rock is
         private readonly bool[] _sea, _outlet;
         private readonly bool[] _cut;           // where water has cut its way out of a hollow
-        private float[]? _stand;                // how high the bigger land's lakes stand, or NaN; or null if there are none
+        /// How high the bigger land's lakes stand where they are, and round them how high the ground has to stay to hold them in, which is never
+        /// higher than it was to begin with. Or null if there are none.
+        private float[]? _stand;
+        private bool[]? _bank;                  // which of those are round a lake and not in it, until the land has its shape
         private int[] _order = [];
         private int _land;
         private readonly float[] _runoff;       // metres a year, for each row and column of a coarse grid
@@ -160,11 +164,12 @@ public sealed partial class PatchGenerator
                 }
             Parallel.For(0, _size, Limit, row => { Lie(row); Rock(row); });
             Valleys();
+            Banks();
             FindSea();
             Parallel.For(0, _size, Limit, row =>
             {
                 for (int cell = row * _size, end = cell + _size; cell < end; cell++)
-                    _height[cell] = coarser == null || _sea[cell] || _held[cell] || Stands(cell) ? _rise[cell] : Math.Max(_rise[cell] - coarser.Worn(cell % _size, row), .02f);
+                    _height[cell] = coarser == null || _sea[cell] || _held[cell] || Stands(cell) ? _rise[cell] : Math.Max(_rise[cell] - coarser.Worn(cell % _size, row), Floor(cell));
             });
             Settle();
             Edges();
@@ -186,7 +191,6 @@ public sealed partial class PatchGenerator
         private void Lie(int row)
         {
             var rough = new float[_size];
-            var shore = new float[_size];
             var line = new Line(_frame, row);
             var (columns, rows) = Bends(line);
             Span<float> weights = stackalloc float[9];
@@ -235,31 +239,7 @@ public sealed partial class PatchGenerator
                     height += beside[way] * weights[way];
                     river += rivers[way] * weights[way];
                 }
-                // Lakes reach as far as their part of what's mixed here. They stand at one level, whichever square sees them.
-                float lake = float.NaN, part = 0f;
-                bool closed = true;
-                for (int way = 0; way < 9 && wet; way++)
-                    if (!float.IsNaN(lakes[way]))
-                    {
-                        part += weights[way];
-                        lake = float.IsNaN(lake) ? lakes[way] : Math.Max(lake, lakes[way]);
-                        closed &= Closed(way == 8 ? cell : _from.Next(cell, way));
-                    }
-                if (part > .2f)
-                {
-                    if (_stand == null)
-                        lock (_order)
-                            if (_stand == null)
-                            {
-                                var stand = new float[_rise.Length];
-                                Array.Fill(stand, float.NaN);
-                                _stand = stand;
-                            }
-                    _stand[row * _size + i] = lake;
-                    if (closed) Shuts(row * _size + i);
-                }
-                // Its shores hold it in, and slope away from it.
-                shore[i] = part is > 0f and <= .2f ? lake - (1f - part / .2f) * .02f * (float)_from.Metres : float.MinValue;
+                if (wet) Lakes(row * _size + i, cell, height, beside, lakes, weights);
                 _rise[row * _size + i] = height;
                 // Steep land is rugged; valley floors, plains by the sea, and the sea's bed are smoother.
                 float even = height > 0f ? Math.Clamp(height / 150f, .15f, 1f) : .25f;
@@ -273,7 +253,51 @@ public sealed partial class PatchGenerator
                 float strength = (float)(length * Math.Pow(length / (_from.Metres * 2.5), .22));
                 AddNoise(line, length, _world.Seed + 200 + power * 7919, rough, strength, _rise, row * _size);
             }
-            for (int i = 0; i < _size; i++) _rise[row * _size + i] = Math.Max(_rise[row * _size + i], shore[i]);
+        }
+
+        /// Lakes reach as far as their part of what's mixed at a point. They stand at one level, whichever square sees them. Beyond that their shores hold them in, and slope away from them.
+        private void Lakes(int point, int cell, float height, ReadOnlySpan<float> beside, ReadOnlySpan<float> lakes, ReadOnlySpan<float> weights)
+        {
+            float bank = float.MinValue, above = float.MaxValue;
+            bool within = false;
+            // Two can be close together, with one much higher than the other: the highest first.
+            while (true)
+            {
+                float lake = float.MinValue, part = 0f, top = height;
+                for (int way = 0; way < 9; way++) if (lakes[way] < above && lakes[way] > lake) lake = lakes[way];
+                if (lake == float.MinValue) break;
+                float least = lake - .2f;
+                bool closed = true;
+                for (int way = 0; way < 9; way++)
+                    if (lakes[way] < above && lakes[way] >= least)
+                    {
+                        part += weights[way];
+                        top += (lakes[way] - beside[way]) * weights[way];
+                        closed &= Closed(way == 8 ? cell : _from.Next(cell, way));
+                    }
+                if (part > .2f)
+                {
+                    within = lake > bank;
+                    bank = Math.Max(bank, lake);
+                    if (within && closed) Shuts(point);
+                    break;
+                }
+                // The first point past the edge is as high as the lake is, whichever way it's looked at from.
+                float metres = (float)_from.Metres, near = part / (.2f - .9f * _metres / metres), low = Math.Min(top, lake - .02f * metres);
+                if (part > 0f) bank = Math.Max(bank, low + (lake - low) * Math.Min(near, 1f));
+                above = least;
+            }
+            if (bank == float.MinValue) return;
+            if (_stand == null)
+                lock (_order)
+                    if (_stand == null)
+                    {
+                        var stand = new float[_rise.Length];
+                        Array.Fill(stand, float.MinValue);
+                        _bank = new bool[_rise.Length];
+                        _stand = stand;
+                    }
+            (_stand[point], _bank![point]) = (bank, !within);
         }
 
         private void Rock(int row)
@@ -324,6 +348,10 @@ public sealed partial class PatchGenerator
             }
         }
 
+        /// How long the bends are that the bigger land's shape is given, and how far they move it, in its points. Any stronger for their length and they'd fold the land over:
+        /// places would be there twice, and rivers would run outside their valleys.
+        private static readonly (double Length, double Strength)[] Turns = [(6, 1.6), (3, .6), (1.5, .2)];
+
         /// How far to one side to look, in columns and rows, for what's under each point of a row. The bigger land's valleys can only run eight ways, and this bends them.
         /// It's worked out as a direction through the planet, as faces don't agree on which way is along.
         private (float[] Columns, float[] Rows) Bends(Line line)
@@ -331,10 +359,10 @@ public sealed partial class PatchGenerator
             var one = new float[_size];
             Array.Fill(one, 1f);
             float[] x = new float[_size], y = new float[_size], z = new float[_size];
-            for (int octave = 0; octave < 3; octave++)
+            for (int octave = 0; octave < Turns.Length; octave++)
             {
-                double length = _from.Metres * 5 / (1 << octave);
-                float strength = (float)(_from.Metres * 2.4 / (1 << octave));
+                double length = _from.Metres * Turns[octave].Length;
+                float strength = (float)(_from.Metres * Turns[octave].Strength);
                 AddNoise(line, length, _world.Seed + 101 + octave, one, strength, x, 0);
                 AddNoise(line, length, _world.Seed + 111 + octave, one, strength, y, 0);
                 AddNoise(line, length, _world.Seed + 121 + octave, one, strength, z, 0);
@@ -351,9 +379,9 @@ public sealed partial class PatchGenerator
         private (double Columns, double Rows) BendAt(double column, double row)
         {
             double x = 0, y = 0, z = 0;
-            for (int octave = 0; octave < 3; octave++)
+            for (int octave = 0; octave < Turns.Length; octave++)
             {
-                double length = _from.Metres * 5 / (1 << octave), strength = _from.Metres * 2.4 / (1 << octave);
+                double length = _from.Metres * Turns[octave].Length, strength = _from.Metres * Turns[octave].Strength;
                 x += Spot(column, row, length, _world.Seed + 101 + octave) * strength;
                 y += Spot(column, row, length, _world.Seed + 111 + octave) * strength;
                 z += Spot(column, row, length, _world.Seed + 121 + octave) * strength;
@@ -407,6 +435,8 @@ public sealed partial class PatchGenerator
 
         /// Whether a place is under one of the bigger land's lakes.
         private bool Stands(int cell) => _stand != null && _rise[cell] < _stand[cell];
+        /// The lowest that a place that isn't sea or under a lake can go: above the sea, and high enough to hold back any lake beside it.
+        private float Floor(int cell) => _stand == null ? .02f : Math.Max(_stand[cell], .02f);
         private float Surface(int cell) => _stand != null && _stand[cell] > _height[cell] ? _stand[cell] : _height[cell];
 
         /// How many points in from the edges the land is settled.
@@ -533,15 +563,16 @@ public sealed partial class PatchGenerator
                     continue;
                 }
                 if (way == PlanetLand.Nowhere) { _level[cell] = _height[cell] = Math.Min(_height[cell], _rise[cell]); continue; }
+                float lowest = Floor(cell);
                 int next = cell + _offsets[way];
                 float below = _level[next], metres = (way & 1) == 0 ? _metres : _metres * 1.4142f;
                 if (_held[cell])
                 {
                     // Where the ground beside a river has worn lower, the river goes down with it, or it would be left standing on a wall.
-                    float bed = Math.Max(_rise[cell], .02f), most = Steepest(cell, bed) * _metres;
+                    float bed = Math.Max(_rise[cell], lowest), most = Steepest(cell, bed) * _metres;
                     for (int w = 0; w < CubeGrid.Ways; w++)
                         if (Next(cell, w) is var n && n >= 0 && _level[n] is var its && its < bed) bed = Math.Min(bed, its + most * ((w & 1) == 0 ? 1f : 1.4142f));
-                    _height[cell] = Math.Max(bed, Math.Min(below + 1e-4f, _rise[cell]));
+                    _height[cell] = Math.Max(Math.Max(bed, lowest), Math.Min(below + 1e-4f, _rise[cell]));
                     _level[cell] = Math.Max(_height[cell], below + 1e-5f);
                     continue;
                 }
@@ -562,7 +593,7 @@ public sealed partial class PatchGenerator
                 bool inside = Inner(cell);
                 for (int w = 0; w < CubeGrid.Ways; w++)
                     if ((inside ? cell + _offsets[w] : Next(cell, w)) is var n && n >= 0 && _level[n] is var its && its < height) height = Math.Min(height, its + limit * ((w & 1) == 0 ? 1f : 1.4142f));
-                _height[cell] = _level[cell] = Math.Max(height, below + 1e-4f);
+                _height[cell] = _level[cell] = Math.Max(Math.Max(height, lowest), below + 1e-4f);
             }
         }
 
@@ -583,7 +614,8 @@ public sealed partial class PatchGenerator
                         if (_sea[cell] || _held[cell] || Stands(cell) || _flow[cell] > spring) continue;
                         float h = before[cell], l = before[cell - 1], r = before[cell + 1], u = before[cell - _size], d = before[cell + _size];
                         float steep = Math.Max(MathF.Abs(r - l), MathF.Abs(d - u)) / (2f * _metres);
-                        _height[cell] = h + ((l + r + u + d) * .25f - h) * (steep < .8f ? .7f : .15f);
+                        h += ((l + r + u + d) * .25f - h) * (steep < .8f ? .7f : .15f);
+                        _height[cell] = _stand == null ? h : Math.Max(h, _stand[cell]);
                     }
                 });
             }
@@ -642,7 +674,7 @@ public sealed partial class PatchGenerator
                 float from = Math.Max(_height[deepest], to + way.Count * _metres * 1e-5f), fall = (from - to) / (way.Count + 1);
                 if (from > _level[deepest] - .2f) continue;
                 for (int k = 0; k < way.Count; k++)
-                    if (from - fall * (k + 1) is var bed && bed < _height[way[k]]) { _height[way[k]] = bed; _cut[way[k]] = true; }
+                    if (Math.Max(from - fall * (k + 1), Floor(way[k])) is var bed && bed < _height[way[k]]) { _height[way[k]] = bed; _cut[way[k]] = true; }
                 foreach (int cell in hollow) open[cell] = true;
                 any = true;
             }
@@ -824,9 +856,9 @@ public sealed partial class PatchGenerator
             {
                 height -= _metres * 1e-5f;
                 if (Stands(cell)) continue;
-                _height[cell] = Math.Min(_height[cell], Math.Max(height, .02f));
+                _height[cell] = Math.Min(_height[cell], Math.Max(height, Floor(cell)));
                 for (int side = 0; side < CubeGrid.Ways; side++)
-                    if (Next(cell, side) is var n && n >= 0 && !OnEdge(n) && !_sea[n] && !Stands(n)) _height[n] = Math.Min(_height[n], Math.Max(height, .02f) + _metres * .5f);
+                    if (Next(cell, side) is var n && n >= 0 && !OnEdge(n) && !_sea[n] && !Stands(n)) _height[n] = Math.Min(_height[n], Math.Max(Math.Max(height, .02f) + _metres * .5f, Floor(n)));
             }
             return true;
         }
@@ -867,6 +899,7 @@ public sealed partial class PatchGenerator
             var lakes = new bool[count];
             for (int cell = 0; cell < count; cell++) lakes[cell] = Lake(cell);
             float[] water = Beds();
+            Slope(water, lakes, uncut);
             Boulders(water, lakes);
             float[] cover = water;
             var flow = new byte[count];

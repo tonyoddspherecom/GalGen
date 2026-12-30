@@ -383,9 +383,8 @@ public sealed class WorldGenerator
                     {
                         var (px, py, pz) = PlanetSurface.OnCube(face, 2f * i / (Coarse - 1) - 1f, 2f * j / (Coarse - 1) - 1f);
                         Vec p = new Vec(px, py, pz).Unit();
-                        // Easterlies in the tropics, westerlies beyond them, easterlies again by the poles.
-                        float latitude = MathF.Asin(Math.Clamp(p.Y, -1f, 1f)), a = MathF.Abs(latitude);
-                        float toEast = -MathF.Cos(3f * latitude), toNorth = -MathF.Sign(latitude) * .6f * MathF.Sin(6f * a);
+                        float a = MathF.Abs(MathF.Asin(Math.Clamp(p.Y, -1f, 1f)));
+                        var (toEast, toNorth) = Dunes.Prevailing(p.Y);
                         Vec east = new Vec(p.Z, 0f, -p.X).Unit(), north = p.Cross(east);
                         Vec upwind = p - east * (toEast * .05f) - north * (toNorth * .05f);
                         var (f, u, v) = PlanetSurface.Locate(upwind.X, upwind.Y, upwind.Z);
