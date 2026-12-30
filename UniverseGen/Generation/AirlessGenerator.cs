@@ -46,6 +46,7 @@ public sealed class AirlessGenerator
             int face = number / (across * across), left = number % across * Craters.Side, top = number / across % across * Craters.Side;
             tile.Place((column, row) => CubeGrid.Direction(face, (left + column + .5) / size, (top + row + .5) / size), world.RadiusKm * 1000.0);
             craters.Dig(tile, metres, true);
+            craters.Flows?.Skin(tile, metres);
             for (int i = 0; i < Craters.Points; i++)
             {
                 int cell = grid.Index(face, left + i % Craters.Side, top + i / Craters.Side);
@@ -62,9 +63,15 @@ public sealed class AirlessGenerator
             for (int cell = row * size; cell < (row + 1) * size; cell++) ground[cell] = Kind(ground[cell], on[cell], world.Icy);
         });
         var heights = new short[grid.Count];
-        for (int i = 0; i < heights.Length; i++) heights[i] = (short)Math.Clamp(MathF.Round(land[i]), short.MinValue, short.MaxValue);
+        var cover = new ushort[grid.Count];
+        for (int i = 0; i < heights.Length; i++)
+        {
+            heights[i] = (short)Math.Clamp(MathF.Round(land[i]), short.MinValue, short.MaxValue);
+            // The only seas here are of lava.
+            if (world.Sea != SeaType.None && heights[i] < 0) (cover[i], ground[i]) = ((ushort)-heights[i], GroundType.Lava);
+        }
         progress?.Report(1f);
-        return new PlanetLand(grid, SeaType.None, world.Rock, world.RadiusKm, heights, new ushort[grid.Count], new byte[grid.Count], Nowhere(grid.Count), ground);
+        return new PlanetLand(grid, world.Sea, world.Rock, world.RadiusKm, heights, cover, new byte[grid.Count], Nowhere(grid.Count), ground);
     }
 
     /// <summary>Makes a square from a whole planet.</summary>
@@ -99,7 +106,7 @@ public sealed class AirlessGenerator
         // What's thrown out of ice is clean and white.
         Craters.Pale when icy => GroundType.Snow, Craters.Bare or Craters.Boulder when icy => GroundType.Ice, Craters.Dark => GroundType.Dust,
         // Rubble lies on frost as it does on rock.
-        Craters.Pale => GroundType.Dust, Craters.Bare or Craters.Boulder => GroundType.Rock, _ => kind,
+        Craters.Molten => GroundType.Lava, Craters.Set when kind == GroundType.Lava => GroundType.Rock, Craters.Pale => GroundType.Dust, Craters.Bare or Craters.Boulder => GroundType.Rock, _ => kind,
     };
 
     private static LandPatch Make(StarSystemBody planet, ILand from, float radiusKm, LandSquare square, int threads, IProgress<float>? progress, CancellationToken cancellationToken)
@@ -121,9 +128,11 @@ public sealed class AirlessGenerator
         int size = square.Size, across = size / Craters.Side, tiles = across * across, done = 0;
         var heights = new float[size * size];
         var ground = new GroundType[size * size];
-        Parallel.For(0, tiles, limit, () => (Tile: new Craters.Tile(), Rough: new float[Craters.Points], Wander: new float[2 * Craters.Points]), (number, _, room) =>
+        var cover = new float[size * size];
+        var sea = new bool[size * size];
+        Parallel.For(0, tiles, limit, () => (Tile: new Craters.Tile(), Rough: new float[Craters.Points], Wander: new float[2 * Craters.Points], Open: new float[Craters.Points], Crust: new float[Craters.Points]), (number, _, room) =>
         {
-            var (tile, rough, wander) = room;
+            var (tile, rough, wander, open, crust) = room;
             int left = number % across * Craters.Side, top = number / across * Craters.Side;
             tile.Place((column, row) => frame.Direction(left + column, top + row), frame.Radius);
             craters.Dig(tile, frame.Metres, true);
@@ -148,7 +157,24 @@ public sealed class AirlessGenerator
             {
                 int column = left + i % Craters.Side, row = top + i / Craters.Side, cell = row * size + column;
                 heights[cell] = tile.Height[i];
-                ground[cell] = Kind(under.Kind(column, row, wander[i], wander[Craters.Points + i]), tile.On[i], world.Icy);
+                GroundType kind = ground[cell] = Kind(under.Kind(column, row, wander[i], wander[Craters.Points + i]), tile.On[i], world.Icy);
+                if (craters.Flows == null) continue;
+                sea[cell] = heights[cell] < 0f;
+                cover[cell] = sea[cell] ? -heights[cell] : tile.Melt[i];
+                // Lava that's neither in the sea nor in a river has welled up where plates part.
+                open[i] = sea[cell] ? float.MaxValue : kind != GroundType.Lava ? 0f : tile.On[i] == Craters.Molten ? tile.Room[i] : Flows.Ashore;
+                if (sea[cell]) ground[cell] = GroundType.Lava;
+            }
+            if (craters.Flows is { } flows)
+            {
+                flows.Cool(tile, frame.Metres, open, crust);
+                for (int i = 0; i < Craters.Points; i++)
+                {
+                    if (crust[i] == 0f) continue;
+                    int cell = (top + i / Craters.Side) * size + left + i % Craters.Side;
+                    ground[cell] = GroundType.Rock;
+                    if (cover[cell] > 0f) cover[cell] += crust[i];
+                }
             }
             progress?.Report(.05f + .9f * Interlocked.Increment(ref done) / tiles);
             return room;
@@ -161,11 +187,11 @@ public sealed class AirlessGenerator
             {
                 int cell = row * size + column, l = column > 0 ? cell - 1 : cell, r = column < size - 1 ? cell + 1 : cell, u = row > 0 ? cell - size : cell, d = row < size - 1 ? cell + size : cell;
                 float a = (heights[r] - heights[l]) / (r - l), b = (heights[d] - heights[u]) * size / (d - u);
-                if (a * a + b * b > steepest * steepest) ground[cell] = world.Icy ? GroundType.Ice : GroundType.Rock;
+                if (a * a + b * b > steepest * steepest && cover[cell] == 0f && ground[cell] != GroundType.Lava) ground[cell] = world.Icy ? GroundType.Ice : GroundType.Rock;
             }
         });
         progress?.Report(1f);
-        return new LandPatch(frame, heights, new float[heights.Length], new byte[heights.Length], Nowhere(heights.Length), ground, new bool[heights.Length], heights);
+        return new LandPatch(frame, heights, cover, new byte[heights.Length], Nowhere(heights.Length), ground, sea, heights);
     }
 
     /// Smooth noise with features of one length, in metres, fixed to the planet. Places are too many metres from its centre for a float, so whole features are counted as integers.
@@ -238,7 +264,9 @@ public sealed class AirlessGenerator
                 {
                     if (cells[i] < 0) continue;
                     int at = (top + i / Craters.Side) * _columns + left + i % Craters.Side;
-                    (_height[at], _kind[at], _sand[at], known[at]) = (from.Height(cells[i]) - tile.Height[i], from.Ground(cells[i]), from.Sand(cells[i]), true);
+                    // Seas and rivers of lava are found again, so they don't spill on to their shores.
+                    bool melt = craters.Flows != null && (from.Sea(cells[i]) || tile.On[i] == Craters.Molten);
+                    (_height[at], _kind[at], _sand[at], known[at]) = (from.Height(cells[i]) - tile.Height[i], melt ? GroundType.Rock : from.Ground(cells[i]), from.Sand(cells[i]), true);
                 }
                 return tile;
             }, _ => { });

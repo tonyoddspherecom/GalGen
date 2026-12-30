@@ -94,7 +94,7 @@ internal sealed class Cracks(WorldGenerator.World world)
 
     /// Cuts the ground into plates, each what's nearest to its middle, with a trough between them.
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]
-    private void Plates(Craters.Tile tile, float size, int salt, float width, float depth, float[]? where)
+    internal void Plates(Craters.Tile tile, float size, int salt, float width, float depth, float[]? where)
     {
         Vector3[] middles = [.. Dunes.Places(tile, _radius, size, size * 3, _seed + salt).Select(p => p.At)];
         if (middles.Length < 2) return;

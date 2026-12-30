@@ -17,9 +17,9 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     public SeaType Sea { get; } = sea;
     public RockType Rock { get; } = rock;
     public float RadiusKm { get; } = radiusKm;
-    /// Metres above sea level of the solid ground: under the water, and under the ice.
+    /// Metres above sea level of the solid ground: under any water, ice or lava.
     public short[] Heights { get; } = heights;
-    /// Metres of water or ice lying on it; <see cref="Ground"/> says which.
+    /// Metres of water, ice or lava lying on it, with any crust that's on that; <see cref="Ground"/> says which.
     public ushort[] Cover { get; } = cover;
     /// How much water runs through, as <see cref="FlowToByte"/> gives it.
     public byte[] Flow { get; } = flow;
@@ -34,7 +34,8 @@ public sealed class PlanetLand(CubeGrid grid, SeaType sea, RockType rock, float 
     /// How much sand has blown there, from 0 to 255, for a dry world's past; or null.
     internal byte[]? Sand { get; init; }
 
-    internal bool InSea(int cell) => Sea != SeaType.None && Downstream[cell] == Nowhere;
+    /// Lava has no rivers worked out: anything below its level is sea.
+    internal bool InSea(int cell) => Sea == SeaType.Lava ? Heights[cell] < 0 : Sea != SeaType.None && Downstream[cell] == Nowhere;
 
     double ILand.Metres => RadiusKm * 1000.0 * Math.Sqrt(4 * Math.PI / Grid.Count);
     int ILand.Total => Grid.Size;

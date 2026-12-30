@@ -15,9 +15,9 @@ public sealed class LandPatch
     /// Between one point and the next, on average over the planet.
     public float Metres { get; }
     public float RadiusKm { get; }
-    /// Metres above sea level of the solid ground, under any water or ice.
+    /// Metres above sea level of the solid ground, under any water, ice or lava.
     public float[] Heights { get; }
-    /// Metres of water or ice lying on it; <see cref="Ground"/> says which.
+    /// Metres of water, ice or lava lying on it, with any crust that's on that; <see cref="Ground"/> says which.
     public float[] Cover { get; }
     /// How much water runs through, as <see cref="PlanetLand.FlowToByte"/> gives it.
     public byte[] Flow { get; }

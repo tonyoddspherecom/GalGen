@@ -34,6 +34,7 @@ internal sealed class Craters
     private readonly float _share = 1f;         // only those newer than this, from 0 to 1
     private readonly WorldGenerator.World _world;
     private readonly Cracks? _cracks;           // on worlds of ice
+    private readonly Flows? _flows;             // on worlds of lava, which have no craters
     private readonly double _least;             // the smallest there are, as a radius in metres
 
     public Craters(WorldGenerator.World world)
@@ -43,6 +44,7 @@ internal sealed class Craters
         _simple = 2500f / Math.Clamp(world.Gravity, .02f, 3f);
         _world = world;
         if (world.Icy) (_cracks, _simple) = (new Cracks(world), _simple * .7f);
+        if (world.Molten) _flows = new Flows(world);
         _air = world.Air != AtmosphereType.None;
         // Air stops small ones before they land, and wind and dust wear away those that do. Thick air lets only great ones through.
         _least = world.Air switch { AtmosphereType.None => 0, AtmosphereType.Thin => 60, _ => 1200 };
@@ -51,8 +53,10 @@ internal sealed class Craters
     /// <param name="share">How much of them there are: only the newest. 0 is none.</param>
     public Craters(WorldGenerator.World world, float share) : this(world) => (_share, _amount) = (share, share > 0f ? _amount : 0f);
 
-    /// What craters, or cracks in ice, have left on the ground at a point.
-    public const byte Plain = 0, Pale = 1, Bare = 2, Boulder = 3, Dark = 4;
+    /// What craters, cracks in ice or flows of lava have left on the ground at a point.
+    public const byte Plain = 0, Pale = 1, Bare = 2, Boulder = 3, Dark = 4, Molten = 5, Set = 6;
+
+    public Flows? Flows => _flows;
 
     /// Where a tile's points are: in metres from its middle, which is itself in metres from the planet's centre.
     public sealed class Tile
@@ -62,6 +66,8 @@ internal sealed class Craters
         /// What craters add to the height of each point, in metres.
         public readonly float[] Height = new float[Points];
         public readonly byte[] On = new byte[Points];
+        /// How deep melted rock lies on each point, in metres, and how wide that is.
+        public readonly float[] Melt = new float[Points], Room = new float[Points];
         /// How far the furthest point is from the middle.
         internal double Far;
         /// What turns metres into columns and rows, near the middle.
@@ -117,6 +123,7 @@ internal sealed class Craters
         Array.Clear(tile.On);
         tile.Pits.Clear();
         _cracks?.Open(tile, metres);
+        _flows?.Pour(tile, metres);
         if (_amount <= 0f) return;
         double smallest = Math.Max(metres * 2.2, _least), cell = Biggest * _radius;
         for (int size = 0; cell * Ball > smallest; size++, cell *= Smaller)

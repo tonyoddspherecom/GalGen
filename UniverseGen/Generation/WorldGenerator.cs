@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using UniverseGen.Models;
@@ -483,6 +484,18 @@ public sealed class WorldGenerator
         internal AtmosphereType Air => _planet.Atmosphere;
         /// Whether its crust is ice.
         internal bool Icy => _planet.Type == BodyType.Frozen;
+        /// Whether it's partly melted.
+        internal bool Molten => _planet.Type == BodyType.Lava;
+        /// How high the ground is in a direction from its centre, and which way it falls from there, leaving out what's smaller than so many radii.
+        internal (float Height, Vector3 Down) Downhill(Vector3 up, float apart)
+        {
+            Vector3 east = Vector3.Normalize(Vector3.Cross(MathF.Abs(up.Y) < .8f ? Vector3.UnitY : Vector3.UnitX, up)), north = Vector3.Cross(up, east);
+            Vector3 a = Vector3.Normalize(up + east * apart), b = Vector3.Normalize(up - east * apart), c = Vector3.Normalize(up + north * apart), d = Vector3.Normalize(up - north * apart);
+            V heights = At(Vector256.Create(up.X, a.X, b.X, c.X, d.X, up.X, up.X, up.X), Vector256.Create(up.Y, a.Y, b.Y, c.Y, d.Y, up.Y, up.Y, up.Y),
+                Vector256.Create(up.Z, a.Z, b.Z, c.Z, d.Z, up.Z, up.Z, up.Z), 1f / apart, craters: false).Height;
+            Vector3 down = east * (heights[2] - heights[1]) + north * (heights[4] - heights[3]);
+            return (heights[0] - _level, down.LengthSquared() > 1e-6f ? Vector3.Normalize(down) : east);
+        }
         /// How cracked that is, from 0 to 1.
         internal float Cracking => _cracks;
         /// How far eight places are into plains where fresh ice has covered what was there, from 0 to 1. They're the bright ones.
