@@ -480,6 +480,29 @@ public sealed class WorldGenerator
         internal float Level => _level;
         /// Whether it's a dry world as it was long ago.
         internal bool Past => _past;
+        /// How much of it is under the sea, from 0 to 1.
+        internal float SeaShare => _seaShare;
+        /// How much of a square of it is, near enough: that goes by places spread over it, and shores move a little when its land is made.
+        internal float SeaShareOf(LandSquare square)
+        {
+            const int each = 16;
+            if (_sea == SeaType.None) return 0f;
+            Span<float> x = stackalloc float[8], y = stackalloc float[8], z = stackalloc float[8];
+            float finest = SphereRow.Finest(square.Across * each);
+            int under = 0;
+            for (int row = 0; row < each; row++)
+                for (int column = 0; column < each; column += 8)
+                {
+                    for (int i = 0; i < 8; i++)
+                    {
+                        var (dx, dy, dz) = CubeGrid.Direction(square.Face, (square.Column + (column + i + .5) / each) / square.Across, (square.Row + (row + .5) / each) / square.Across);
+                        (x[i], y[i], z[i]) = ((float)dx, (float)dy, (float)dz);
+                    }
+                    V height = At(Vector256.Create<float>(x), Vector256.Create<float>(y), Vector256.Create<float>(z), finest, craters: false).Height;
+                    under += BitOperations.PopCount(Vector256.LessThan(height, Vector256.Create(_level)).ExtractMostSignificantBits());
+                }
+            return under / (float)(each * each);
+        }
         internal AtmosphereType Air => _planet.Atmosphere;
         /// Whether its crust is ice.
         internal bool Icy => _planet.Type == BodyType.Frozen;
