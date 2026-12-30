@@ -107,7 +107,7 @@ public sealed partial class PatchGenerator
             {
                 int next = Onward(cell);
                 var way = Way(cell);
-                float flow = _from.Flow(cell), h0 = _from.Height(cell), h1 = _from.Sea(next) ? Math.Min(h0, 0f) : Math.Min(_from.Height(next), h0), half = Width(flow) / 2f / _metres;
+                float flow = _from.Flow(cell), h0 = Top(cell), h1 = _from.Sea(next) ? Math.Min(h0, 0f) : Math.Min(Top(next), h0), half = Width(flow) / 2f / _metres;
                 for (int i = 0; i < way.Length; i++)
                 {
                     var (c0, r0) = Round(cell, i);
@@ -155,6 +155,9 @@ public sealed partial class PatchGenerator
                 }
                 return rounds[(cell, part)] = (column, row);
             }
+
+            // Through a lake a river goes along the top. Along the bottom, it would cut the shores down to there.
+            float Top(int cell) => _from.Lake(cell) is var lake && lake > _from.Height(cell) ? lake : _from.Height(cell);
 
             int ToEnd(int cell)
             {
@@ -572,7 +575,9 @@ public sealed partial class PatchGenerator
                     var (_, level, turn, side) = reach.At(column, row, _shape);
                     float width = Width(reach.Flow), half = width / 2f / _metres, depth = Depth(reach.Flow), away = near[at];
                     float top = level - .15f * depth;
-                    if (Lake(at) && _level[at] > top + .5f) continue;
+                    // Down with the ground, where that has worn lower.
+                    if (_held[at]) top -= Math.Max(_rise[at] - _level[at] - _metres * .5f, 0f);
+                    if (Lake(at) && (_level[at] > top + .5f || Stands(at))) continue;
                     // Which side of the middle this is: 1 at the bank on the inside of the bend, and -1 at the one on the outside.
                     float inner = Math.Clamp(side / half, -1.7f, 1.7f) * MathF.Sign(turn);
                     float sandy = Math.Clamp((width / _metres - 5f) / 5f, 0f, 1f) * reach.Gentle, sharp = Math.Clamp(MathF.Abs(turn) * 5f - .1f, 0f, 1f) * sandy;

@@ -507,14 +507,16 @@ public sealed partial class PatchGenerator
         /// How steep a place can stand: soil and loose stone settle to a slope, but where the rock is hard its thickest beds make cliffs.
         private float Steepest(int cell, float height)
         {
-            float hard = _hard[cell] / 255f;
+            float hard = _hard[cell] / 255f, soil = (.22f + .42f * hard) * _steeper;
             if (hard > .62f)
             {
-                float bed = height / 45f + hard * 2f;
+                const float thick = 45f;
+                float bed = height / thick + hard * 2f;
                 bed -= MathF.Floor(bed);
-                if (bed > .68f) return Sheer;
+                // A cliff is no higher than the bed it's in, however far apart the points are.
+                if (bed > .68f) return Math.Min(Sheer, soil + thick / _metres);
             }
-            return (.22f + .42f * hard) * _steeper;
+            return soil;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveOptimization)]
@@ -535,7 +537,11 @@ public sealed partial class PatchGenerator
                 float below = _level[next], metres = (way & 1) == 0 ? _metres : _metres * 1.4142f;
                 if (_held[cell])
                 {
-                    _height[cell] = Math.Max(_rise[cell], .02f);
+                    // Where the ground beside a river has worn lower, the river goes down with it, or it would be left standing on a wall.
+                    float bed = Math.Max(_rise[cell], .02f), most = Steepest(cell, bed) * _metres;
+                    for (int w = 0; w < CubeGrid.Ways; w++)
+                        if (Next(cell, w) is var n && n >= 0 && _level[n] is var its && its < bed) bed = Math.Min(bed, its + most * ((w & 1) == 0 ? 1f : 1.4142f));
+                    _height[cell] = Math.Max(bed, Math.Min(below + 1e-4f, _rise[cell]));
                     _level[cell] = Math.Max(_height[cell], below + 1e-5f);
                     continue;
                 }
