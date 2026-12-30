@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GalGen preview</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/preview.js"></script>
+</head>
+<body>
+  <form id="settings">
+    <h1>GalGen preview</h1>
+    <label>Type <select name="type"><option>Spiral<option>Lenticular<option>Elliptical<option>Irregular</select></label>
+    <label>Age <select name="age"><option>Young<option selected>Mature<option>Old</select></label>
+    <label data-for="Spiral">Arms <output></output><input type="range" name="arms" min="1" max="8" value="3"></label>
+    <label data-for="Spiral">Arm tightness <output></output><input type="range" name="armTightness" min="10" max="100" value="50" data-percent></label>
+    <label data-for="Spiral">Arm width <output></output><input type="range" name="armWidth" min="5" max="80" value="25" data-percent></label>
+    <label data-for="Spiral Lenticular">Bar <output></output><input type="range" name="barStrength" min="0" max="100" value="0" data-percent></label>
+    <label data-for="Spiral Lenticular Elliptical">Bulge <output></output><input type="range" name="bulgeFactor" min="5" max="60" value="20" data-percent></label>
+    <label>Raggedness <output></output><input type="range" name="dissipation" min="0" max="100" value="15" data-percent></label>
+    <label>Seed <input name="seed" inputmode="numeric" pattern="[0-9]{1,19}" maxlength="19" value="2026" autocomplete="off"></label>
+    <button type="button" id="another">Try another seed</button>
+    <details>
+      <summary>Use this galaxy in C#</summary>
+      <pre id="code" tabindex="0"></pre>
+      <button type="button" id="copy">Copy</button>
+    </details>
+  </form>
+
+  <main>
+    <div id="plate">
+      <canvas id="galaxy" width="720" height="720" tabindex="0" role="img" aria-label="The galaxy from above"></canvas>
+      <canvas id="globe" width="600" height="600" tabindex="0" role="img" aria-label="The planet" hidden></canvas>
+      <i id="mark" hidden></i>
+    </div>
+    <p id="caption"></p>
+    <button type="button" id="back" hidden>Back to the galaxy</button>
+  </main>
+
+  <section id="found" aria-live="polite">
+    <h2>What’s there</h2>
+    <p>Click anywhere in the galaxy to see its stars.</p>
+  </section>
+</body>
+</html>

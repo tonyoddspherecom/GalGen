@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "preview",
+      "runtimeExecutable": "dotnet",
+      "runtimeArgs": [
+        "run",
+        "--project",
+        "UniverseGen.Preview",
+        "--",
+        "--no-browser"
+      ],
+      "port": 24750
+    }
+  ]
+}

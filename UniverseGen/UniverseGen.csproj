@@ -11,10 +11,10 @@
     <Optimize>true</Optimize>
   </PropertyGroup>
   <ItemGroup>
-    <!-- The service rebuilds systems and chunks it receives over the wire, which have internal constructors. -->
-    <InternalsVisibleTo Include="UniverseGen.Service" />
-    <!-- Works out where points of land are, to put them where they really go. -->
-    <InternalsVisibleTo Include="UniverseGen.Export" />
     <InternalsVisibleTo Include="UniverseGen.Tests" />
+    <!-- GalGen's own API and website, which aren't in this repository. -->
+    <InternalsVisibleTo Include="UniverseGen.Service" />
+    <InternalsVisibleTo Include="UniverseGen.Export" />
+    <InternalsVisibleTo Include="UniverseGen.Service.Tests" />
   </ItemGroup>
 </Project>
