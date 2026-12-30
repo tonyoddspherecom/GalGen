@@ -9,8 +9,8 @@ namespace UniverseGen.Generation;
 /// with the galaxy seed, so the same star always produces the same system.
 ///
 /// Physical bases used:
-///   • Luminosity   — log-linear interpolation within each spectral class's range.
-///   • Habitable zone — Kopparapu (2013) conservative: [0.95, 1.37] × √L AU.
+///   • Luminosity   — the star's own (<see cref="Star.Suns"/>).
+///   • Habitable zone — Kasting (1993), the narrower: [0.95, 1.37] × √L AU.
 ///   • Snow line    — r ≈ 2.7 × √L AU.
 ///   • Orbits       — Titius–Bode-like log-spaced with ×1.4–2.5 step scatter.
 ///   • Temperature  — equilibrium T = 278.5 × L^0.25 / √r (K), greenhouse-adjusted.
@@ -36,7 +36,7 @@ public sealed class StarSystemGenerator
         ulong seed = StarSeed(star) ^ galaxySeed;
 
         var   cls  = star.Class;
-        float lum  = LuminositySol(cls, star.Luminosity / 255f, star.IsGiant, star.IsSupergiant);
+        float lum  = star.Suns;
 
         float hzIn   = lum > 0f ? 0.95f  * MathF.Sqrt(lum) : 0f;
         float hzOut  = lum > 0f ? 1.37f  * MathF.Sqrt(lum) : 0f;
@@ -47,36 +47,6 @@ public sealed class StarSystemGenerator
         bool oort      = bodies.Length > 0 && NextFloat(ref seed) > 0.15f;
 
         return new StarSystem(designation, cls, lum, hzIn, hzOut, snow, companions, bodies, oort);
-    }
-
-    // ── luminosity ─────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Converts spectral class + within-class luminosity fraction to solar luminosities.
-    /// Uses log-linear interpolation between the class's dim and bright main-sequence ends.
-    /// Giants/supergiants receive a multiplier consistent with luminosity class III/I.
-    /// </summary>
-    private static float LuminositySol(SpectralClass cls, float t,
-                                        bool isGiant, bool isSupergiant)
-    {
-        var (lo, hi) = cls switch
-        {
-            SpectralClass.O          => (30_000f, 300_000f),
-            SpectralClass.B          => (     25f,  30_000f),
-            SpectralClass.A          => (      5f,      25f),
-            SpectralClass.F          => (    1.5f,       5f),
-            SpectralClass.G          => (   0.45f,     1.5f),
-            SpectralClass.K          => (   0.08f,    0.45f),
-            SpectralClass.M          => ( 0.0001f,    0.08f),
-            SpectralClass.WhiteDwarf => ( 0.0001f,   0.005f),
-            _                        => (      0f,       0f),
-        };
-        if (lo <= 0f) return 0f;
-
-        float baseL = MathF.Pow(10f, MathF.Log10(lo) + t * (MathF.Log10(hi) - MathF.Log10(lo)));
-        if (isSupergiant) return baseL * 180f;
-        if (isGiant)      return baseL *  12f;
-        return baseL;
     }
 
     // ── companion stars ────────────────────────────────────────────────────────
@@ -127,7 +97,9 @@ public sealed class StarSystemGenerator
         if (planetCount == 0) return [];
 
         // ── orbital radii ──────────────────────────────────────────────────
-        float rMin = star.Class == SpectralClass.M
+        float rMin = star.IsGiant || star.IsSupergiant
+            ? 0.04f * MathF.Sqrt(lum)                       // it has swallowed any that were nearer, or soon will
+            : star.Class == SpectralClass.M
             ? 0.015f                                        // M dwarfs pack planets tight
             : Math.Max(0.04f, 0.04f * MathF.Pow(lum, 0.25f));
         float rMax = Math.Min(80f * MathF.Sqrt(Math.Max(lum, 0.001f)), 120f);

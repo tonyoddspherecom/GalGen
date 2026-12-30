@@ -74,7 +74,7 @@ internal sealed class GalaxyMath
     public const float Empty = 1e-5f;
     /// Bumped whenever a change to the maths would give a different galaxy from the same params, so
     /// anything that caches generated data (a server, a client's disk cache) knows to throw it away.
-    public const int AlgorithmVersion = 2;
+    public const int AlgorithmVersion = 3;
 
     private const float Pi = MathF.PI;
 
@@ -631,10 +631,27 @@ internal sealed class GalaxyMath
         [0.0000005f, 0.000050f, 0.000400f, 0.003500f, 0.035000f, 0.155000f, 0.998000f, 0.999700f, 0.999950f, 1.0f],
     ];
 
-    // Base luminosity per spectral class (O B A F G K M WD NS BH)
-    private static readonly float[] BaseLuminosity = [0.95f, 0.80f, 0.62f, 0.48f, 0.36f, 0.26f, 0.10f, 0.18f, 0.22f, 0.30f];
+    /// The dimmest and the brightest of each class, in Suns, for most of their lives: O B A F G K M, and white dwarfs.
+    private static readonly (float Dim, float Bright)[] Shining =
+        [(30_000f, 800_000f), (50f, 30_000f), (7f, 50f), (1.6f, 7f), (0.5f, 1.6f), (0.08f, 0.5f), (0.0003f, 0.08f), (0.0001f, 0.03f)];
 
-    private static SpectralClass PickSpectralClass(float r, RegionType region)
+    /// How bright a star is, in Suns, from two rolls from 0 to 1.
+    private static float Suns(SpectralClass sc, StarFlags flags, float a, float b)
+    {
+        static float Between(float dim, float bright, float t) => dim * MathF.Pow(bright / dim, t);
+        if ((flags & StarFlags.Supergiant) != 0) return Between(20_000f, 800_000f, a);
+        if ((flags & StarFlags.Giant) != 0)
+            return sc switch { SpectralClass.G => Between(20f, 80f, a), SpectralClass.K => Between(30f, 300f, a), _ => Between(200f, 2500f, a) };
+        if (sc > SpectralClass.WhiteDwarf) return 0f;
+        var (dim, bright) = Shining[(int)sc];
+        // Most red dwarfs and white dwarfs are somewhere in the middle.
+        if (sc >= SpectralClass.M) return Between(dim, bright, (a + b) * 0.5f);
+        // Of the rest there are always more of the lighter ones, as M^-2.35, and they shine as M^3.5.
+        const float fewer = 1.35f / 3.5f;
+        return dim * MathF.Pow(1f - a * (1f - MathF.Pow(bright / dim, -fewer)), -1f / fewer);
+    }
+
+    private static SpectralClass PickSpectralClass(double r, RegionType region)
     {
         float[] cumulative = RegionCumulative[(int)region < 6 ? (int)region : 0];
         for (int i = 0; i < 10; i++)
@@ -685,13 +702,9 @@ internal sealed class GalaxyMath
             float py = cy + ((h1 & 0xFFFFFF) / (float)0xFFFFFF - 0.5f) * chunkSize;
             float pz = cz + ((h2 & 0xFFFFFF) / (float)0xFFFFFF - 0.5f) * chunkSize;
 
-            // Spectral class from the region's initial mass function
-            float classR = ((h0 >> 24) & 0xFFFF) / (float)0x10000;
+            // Spectral class from the region's initial mass function. It takes a fine roll: in the halo one star in ten million is an O.
+            double classR = ((h0 >> 24) & 0xFFFFFFFF) / (double)0x100000000;
             SpectralClass sc = PickSpectralClass(classR, region);
-
-            // Luminosity: the class's base, varied a little
-            float lumVar = (((h1 >> 24) & 0xFF) / 255.0f - 0.5f) * 0.15f;
-            float lum    = Max(0.0f, Min(1.0f, BaseLuminosity[(int)sc] + lumVar));
 
             var flags = StarFlags.None;
             if (((h2 >> 24) & 0xFF) < 128) flags |= StarFlags.Binary;   // ~50% binary
@@ -699,12 +712,13 @@ internal sealed class GalaxyMath
             // Giant and supergiant rates vary by region
             float giantRate      = region == RegionType.Nursery ? 0.06f  : region >= RegionType.Bulge ? 0.05f  : 0.03f;
             float supergiantRate = region == RegionType.Nursery ? 0.008f : region >= RegionType.Bulge ? 0.000f : 0.001f;
-            if (sc >= SpectralClass.G && sc <= SpectralClass.M && gR < giantRate)
-                { flags |= StarFlags.Giant; lum = Min(1.0f, lum * 3.0f); }
-            if (sc <= SpectralClass.A && gR < supergiantRate)
-                { flags |= StarFlags.Supergiant; lum = 1.0f; }
+            // Red dwarfs outlive the galaxy. What few red giants there are used to be brighter kinds of star.
+            if (sc == SpectralClass.M) giantRate *= 0.015f;
+            if (sc >= SpectralClass.G && sc <= SpectralClass.M && gR < giantRate) flags |= StarFlags.Giant;
+            if (sc <= SpectralClass.A && gR < supergiantRate) flags |= StarFlags.Supergiant;
 
-            stars[i] = new Star(px, py, pz, sc, (byte)(lum * 255.0f), flags);
+            float suns = Suns(sc, flags, ((h1 >> 24) & 0xFFFF) / (float)0xFFFF, ((h1 >> 40) & 0xFFFF) / (float)0xFFFF);
+            stars[i] = new Star(px, py, pz, sc, Star.LuminosityOf(suns), flags);
         }
         return stars;
     }
