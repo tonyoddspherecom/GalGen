@@ -19,6 +19,8 @@ public sealed partial class PatchGenerator
             public float Gentle { get; init; }
             /// How high the lake stands that it has just run out of, if it has.
             public float Lake { get; init; }
+            /// How much of its water it gathers here, from streams too small to follow. Where a river begins, that's all of it.
+            public float More { get; init; }
 
             /// How far a place is from it on the ground, how high the river is at the nearest part of it and how sharply it turns there, and how far away the place is, less than 0 if to the left.
             public (float Away, float Height, float Turn, float Side) At(float column, float row, (float Across, float Lean, float Down) shape)
@@ -52,6 +54,10 @@ public sealed partial class PatchGenerator
         /// How much water runs at each place on a river's course in the bigger land. It's about as much here, whichever way the streams that feed it run, or squares side by side
         /// wouldn't agree on what goes from one to the other.
         private readonly Dictionary<int, float> _full = [];
+        /// How much of that a river gathers there.
+        private readonly Dictionary<int, float> _more = [];
+        /// Where rivers come in at an edge.
+        private readonly HashSet<int> _enters = [];
         /// The ways that rivers go off the square.
         private readonly Dictionary<int, byte> _off = [];
 
@@ -109,14 +115,18 @@ public sealed partial class PatchGenerator
             {
                 int next = Onward(cell);
                 var way = Way(cell);
-                float flow = _from.Flow(cell), h0 = Top(cell), h1 = _from.Sea(next) ? Math.Min(h0, 0f) : Math.Min(Top(next), h0), half = Width(flow) / 2f / _metres;
+                float flow = _from.Flow(cell), came = Math.Min(Came(cell), flow), h0 = Top(cell), h1 = _from.Sea(next) ? Math.Min(h0, 0f) : Math.Min(Top(next), h0), half = Width(flow) / 2f / _metres;
+                float had = came;
                 for (int i = 0; i < way.Length; i++)
                 {
                     var (c0, r0) = Round(cell, i);
                     var (c1, r1) = i + 1 < way.Length ? Round(cell, i + 1) : Runs(next) ? Round(next, 0) : Walk(cell, i, 1);
                     float s = i / (float)way.Length, e = (i + 1f) / way.Length;
+                    // It gathers more water as it goes.
+                    float gathered = Math.Max(came + (flow - came) * e * e, Math.Min(flow, .05f));
                     float turn = Turn(cell, i, half), toTurn = i + 1 < way.Length ? Turn(cell, i + 1, half) : Runs(next) ? Turn(next, 0, half) : turn;
-                    _reaches.Add(new Reach((float)c0, (float)r0, (float)c1, (float)r1, h0 + (h1 - h0) * s, h0 + (h1 - h0) * e, flow) { Turn = turn, ToTurn = toTurn, Gentle = Gentle(cell), Lake = Out(cell) });
+                    _reaches.Add(new Reach((float)c0, (float)r0, (float)c1, (float)r1, h0 + (h1 - h0) * s, h0 + (h1 - h0) * e, gathered) { Turn = turn, ToTurn = toTurn, Gentle = Gentle(cell), Lake = Out(cell), More = Math.Max(gathered - had, 0f) });
+                    had = gathered;
                 }
             }
             foreach (int cell in under)
@@ -214,6 +224,15 @@ public sealed partial class PatchGenerator
                 for (int way = 0; way < CubeGrid.Ways; way++)
                     if (_from.Next(cell, way) is var n && Runs(n) && Onward(n) == cell && (best < 0 || _from.Flow(n) > _from.Flow(best))) best = n;
                 return best;
+            }
+
+            // How much water the rivers that run into a cell bring.
+            float Came(int cell)
+            {
+                float came = 0f;
+                for (int way = 0; way < CubeGrid.Ways; way++)
+                    if (_from.Next(cell, way) is var n && Runs(n) && Onward(n) == cell) came += _from.Flow(n);
+                return came;
             }
 
             // The bigger land's rivers turn only by eighths of a circle. This evens them out over about their own width.
@@ -484,6 +503,7 @@ public sealed partial class PatchGenerator
             {
                 bool Joins(int cell) => _led[cell] != PlanetLand.Nowhere && _full.TryGetValue(cell, out float its) && its > reach.Flow * 1.5f;
                 int c = (int)MathF.Round(reach.Column), r = (int)MathF.Round(reach.Row), toC = (int)MathF.Round(reach.ToColumn), toR = (int)MathF.Round(reach.ToRow);
+                if ((uint)c < (uint)_size && (uint)r < (uint)_size) _more[r * _size + c] = _more.GetValueOrDefault(r * _size + c) + reach.More;
                 while (c != toC || r != toR)
                 {
                     // Never aslant: other water could slip across between the two points.
@@ -534,8 +554,35 @@ public sealed partial class PatchGenerator
                 if (_sea[cell]) continue;
                 if (inward) _in.Add((cell, flow));
                 else if (corners.TryGetValue(cell, out float through)) _in.Add((cell, through));
+                if (inward || corners.ContainsKey(cell)) _enters.Add(cell);
                 Gate(gates, cell, inward, (int)Math.Max(Width(flow) / _metres, 3f));
             }
+        }
+
+        /// The least water there is at each place on a river's course: what can be followed down to it from where rivers begin, or come in.
+        /// Not all of a course has its river. A bend can be cut off where it meets itself, a stream can run into a bigger river that comes across it, and a river can leave its course for lower ground, or reach the sea sooner.
+        /// If the rest of the course had its water all the same, there'd be twice as much where they meet again.
+        private Dictionary<int, float> Followed()
+        {
+            var above = new Dictionary<int, (int Ways, float Water)>();
+            foreach (int cell in _full.Keys)
+                if (_down[cell] != PlanetLand.Nowhere && cell + _offsets[_down[cell]] is var next && _full.ContainsKey(next)) above[next] = (above.GetValueOrDefault(next).Ways + 1, 0f);
+            var sure = new Dictionary<int, float>(_full.Count);
+            foreach (int start in _full.Keys)
+            {
+                if (above.ContainsKey(start)) continue;
+                // Down from each place that no river runs into, as far as where another that hasn't been followed yet comes in.
+                for (int cell = start; ;)
+                {
+                    float full = _full[cell], its = sure[cell] = _enters.Contains(cell) ? full : Math.Min(above.GetValueOrDefault(cell).Water + _more.GetValueOrDefault(cell), full);
+                    if (_down[cell] == PlanetLand.Nowhere || cell + _offsets[_down[cell]] is var next && !_full.ContainsKey(next)) break;
+                    cell += _offsets[_down[cell]];
+                    var to = above[cell];
+                    above[cell] = to = (to.Ways - 1, to.Water + its);
+                    if (to.Ways != 0) break;
+                }
+            }
+            return sure;
         }
 
         /// Has rivers wear through anything that would hold them back, apart from the bigger land's lakes. Otherwise they'd stand in long pools behind every hump on their courses.
@@ -611,7 +658,7 @@ public sealed partial class PatchGenerator
         private float[] Beds()
         {
             var water = new float[_height.Length];
-            Followed(water);
+            Courses(water);
             // Then the streams that found their own way.
             for (int i = _land - 1; i >= 0; i--)
             {
@@ -643,15 +690,26 @@ public sealed partial class PatchGenerator
             return water;
         }
 
+        /// Whether a river has left its course here for another way, and isn't still between its banks.
+        private bool Left(Reach reach, float half)
+        {
+            bool Gone(float column, float row) =>
+                (int)MathF.Round(column) is var c && (int)MathF.Round(row) is var r && (uint)c < (uint)_size && (uint)r < (uint)_size && !_sea[r * _size + c] && _flow[r * _size + c] < reach.Flow * .5f;
+            if (!Gone(reach.Column, reach.Row) && !Gone(reach.ToColumn, reach.ToRow)) return false;
+            float most = 0f;
+            Near(reach, half, (at, _) => most = Math.Max(most, _flow[at]));
+            return most < reach.Flow * .5f;
+        }
+
         /// The beds of the rivers that Valleys follows: deep on the outside of a bend, with a sandbank on the inside.
-        private void Followed(float[] water)
+        private void Courses(float[] water)
         {
             var near = new float[_height.Length];
             var which = new int[_height.Length];
             for (int i = 0; i < _reaches.Count; i++)
             {
                 float half = Width(_reaches[i].Flow) / 2f / _metres;
-                if (half < .5f) continue;
+                if (half < .5f || Left(_reaches[i], half)) continue;
                 int index = i + 1;
                 Near(_reaches[i], half * 1.7f, (at, away) =>
                 {

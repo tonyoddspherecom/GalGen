@@ -522,10 +522,11 @@ public sealed partial class PatchGenerator
             Parallel.For(0, _size, Limit, row => { for (int cell = row * _size, end = cell + _size; cell < end; cell++) _flow[cell] = _sea[cell] ? 0f : RunoffAt(cell) * area; });
             foreach (var (cell, flow) in _in) _flow[cell] += flow;
             foreach (int cell in _full.Keys) _state[cell] = Full;
+            Dictionary<int, float> least = Followed();
             for (int i = _land - 1; i >= 0; i--)
             {
                 int cell = _order[i];
-                if (_state[cell] == Full) _flow[cell] = Math.Clamp(_flow[cell], _full[cell], _full[cell] * 1.5f);
+                if (_state[cell] == Full) _flow[cell] = Math.Clamp(_flow[cell], least[cell], _full[cell] * 1.5f);
                 if (_down[cell] == PlanetLand.Nowhere) continue;
                 int next = cell + _offsets[_down[cell]];
                 if (!_sea[next]) _flow[next] += _flow[cell];
