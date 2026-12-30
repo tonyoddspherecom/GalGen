@@ -454,7 +454,7 @@ public sealed class LandGenerator
             var cover = new ushort[count];
             var flow = new byte[count];
             var ground = new GroundType[count];
-            var dry = DryUp();
+            var (lakes, dry) = Lakes();
             float[] ice = Ice();
             Parallel.For(0, PlanetSurface.Faces * size, Limit, row =>
             {
@@ -462,6 +462,7 @@ public sealed class LandGenerator
                 for (int cell = row * size, end = cell + size; cell < end; cell++)
                 {
                     float height = _height[cell];
+                    heights[cell] = (short)MathF.Floor(Math.Clamp(height, short.MinValue, short.MaxValue));
                     if (ice[cell] > 0f)
                     {
                         cover[cell] = (ushort)ice[cell];
@@ -473,12 +474,12 @@ public sealed class LandGenerator
                         // The salt of a lake that isn't there, unless snow lies on it.
                         if (ground[cell] is not (GroundType.Snow or GroundType.Ice)) ground[cell] = GroundType.Dust;
                     }
-                    else if (Lake(cell))
+                    else if (!float.IsNaN(lakes[cell]))
                     {
-                        cover[cell] = (ushort)Math.Max(_level[cell] - height, 1f);
-                        ground[cell] = _world.Heat(_grid.Direction(cell).Y, Math.Max(_level[cell], 0f)) < 262f ? GroundType.Ice : GroundType.Water;
+                        // To the same whole metre all over it.
+                        cover[cell] = (ushort)Math.Max(MathF.Ceiling(lakes[cell]) - heights[cell], 1f);
+                        ground[cell] = _world.Heat(_grid.Direction(cell).Y, lakes[cell]) < 262f ? GroundType.Ice : GroundType.Water;
                     }
-                    heights[cell] = (short)MathF.Floor(Math.Clamp(height, short.MinValue, short.MaxValue));
                     if (!_sea[cell]) flow[cell] = PlanetLand.FlowToByte(_flow[cell]);
                 }
             });
@@ -486,11 +487,13 @@ public sealed class LandGenerator
         }
 
         /// <summary>
-        /// Shrinks the lakes that lose more to the air than their rivers bring, until the two balance, and gives where that leaves
-        /// dry lake bed. Nothing flows out of those.
+        /// Finds how high the water stands on each lake, which is level, and NaN where there's none. The lakes that lose more to the air than their rivers bring shrink until the two
+        /// balance, and nothing flows out of those. Also gives where that leaves dry lake bed.
         /// </summary>
-        private bool[] DryUp()
+        private (float[] Tops, bool[] Dry) Lakes()
         {
+            var tops = new float[_grid.Count];
+            Array.Fill(tops, float.NaN);
             var dry = new bool[_grid.Count];
             var seen = new bool[_grid.Count];
             var lake = new List<int>();
@@ -506,6 +509,8 @@ public sealed class LandGenerator
                 for (int k = 0; k < lake.Count; k++)
                     for (int way = 0; way < CubeGrid.Ways; way++)
                         if (_grid.Next(lake[k], way) is var n && n != None && !seen[n] && Lake(n)) { seen[n] = true; lake.Add(n); }
+                // Every point was taken to be a little higher than the next, to find the way that water runs out.
+                foreach (int cell in lake) tops[cell] = _level[outlet];
                 if (_flow[outlet] > 0f) continue;
 
                 // What reaches it: the rain on it, and every river that runs in.
@@ -525,10 +530,10 @@ public sealed class LandGenerator
                 {
                     _flow[cell] = 0f;
                     dry[cell] = _height[cell] >= level;
-                    _level[cell] = dry[cell] ? _height[cell] : Math.Max(level, _height[cell] + 3.5f);
+                    tops[cell] = dry[cell] ? float.NaN : level;
                 }
             }
-            return dry;
+            return (tops, dry);
         }
 
         /// <summary>

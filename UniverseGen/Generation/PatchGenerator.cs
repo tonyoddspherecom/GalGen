@@ -893,12 +893,47 @@ public sealed partial class PatchGenerator
 
         // ── the result ────────────────────────────────────────────────────────
 
+        /// Has lakes stand level. To find the way that water runs out of one, it's been taken to stand a little higher at each point than at the next, and along a river's course more so
+        /// than beside it. In the next square made from this one, that would be a higher lake in the middle of the other, with ground built up on both sides to hold it.
+        private void Even(bool[] lakes)
+        {
+            const float most = .5f;         // metres
+            // The bigger land's lakes are one wherever they reach, and any others where they're about as high.
+            bool Same(int one, int two) => MathF.Abs(_level[one] - _level[two]) < most || Stands(one) && Stands(two) && MathF.Abs(_stand![one] - _stand[two]) < most;
+            var seen = new bool[lakes.Length];
+            var lake = new List<int>();
+            for (int start = 0; start < lakes.Length; start++)
+            {
+                if (!lakes[start] || seen[start]) continue;
+                seen[start] = true;
+                lake.Clear();
+                lake.Add(start);
+                float lowest = float.MaxValue, stands = float.MaxValue;
+                for (int k = 0; k < lake.Count; k++)
+                {
+                    int cell = lake[k];
+                    lowest = Math.Min(lowest, _level[cell]);
+                    if (Stands(cell)) stands = Math.Min(stands, _stand![cell]);
+                    for (int way = 0; way < CubeGrid.Ways; way++)
+                        if (Next(cell, way) is var n && n >= 0 && lakes[n] && !seen[n] && Same(n, cell))
+                        {
+                            seen[n] = true;
+                            lake.Add(n);
+                        }
+                }
+                // Where it runs out it's no higher than it should be, unless it couldn't get out there.
+                if (stands != float.MaxValue && lowest < stands + most) lowest = stands;
+                foreach (int cell in lake) if (Stands(cell) || _level[cell] < lowest + most) _level[cell] = lowest;
+            }
+        }
+
         public LandPatch Finish()
         {
             int count = _height.Length;
             var uncut = (float[])_height.Clone();
             var lakes = new bool[count];
             for (int cell = 0; cell < count; cell++) lakes[cell] = Lake(cell);
+            Even(lakes);
             float[] water = Beds();
             Slope(water, lakes, uncut);
             Boulders(water, lakes);
